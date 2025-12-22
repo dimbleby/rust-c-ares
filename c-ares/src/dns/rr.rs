@@ -342,7 +342,7 @@ impl DnsRr {
         Ok(self)
     }
 
-    /// Delete the option for the RR by id.
+    /// Delete the option for the RR by id.  Every occurrence of the option is removed.
     pub fn del_opt_byid(&mut self, key: DnsRrKey, opt: u16) -> Result<&mut Self> {
         let status =
             unsafe { c_ares_sys::ares_dns_rr_del_opt_byid(self.as_mut_ptr(), key.into(), opt) };

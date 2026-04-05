@@ -83,7 +83,7 @@ impl Drop for LibraryGuard {
 type ServerStateCallback = dyn Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static;
 
 #[cfg(cares1_34)]
-type PendingWriteCallback = dyn Fn() + Send + Sync + 'static;
+type NotifyCallback = dyn Fn() + Send + Sync + 'static;
 
 /// A channel for name service lookups.
 ///
@@ -113,7 +113,9 @@ struct OwnedChannel {
     #[cfg(cares1_29)]
     server_state_callback: Option<Arc<ServerStateCallback>>,
     #[cfg(cares1_34)]
-    pending_write_callback: Option<Arc<PendingWriteCallback>>,
+    pending_write_callback: Option<Arc<NotifyCallback>>,
+    #[cfg(cares1_35)]
+    query_enqueue_callback: Option<Arc<NotifyCallback>>,
 
     // Release after destroying the channel and dropping its callbacks.
     _library: LibraryGuard,
@@ -155,10 +157,14 @@ impl Channel {
     /// ```
     pub fn with_options(mut options: Options) -> Result<Channel> {
         #[cfg(cares1_34)]
-        if options.pending_write_callback.is_some()
-            && options.optmask & c_ares_sys::ARES_OPT_EVENT_THREAD != 0
-        {
-            return Err(Error::EFORMERR);
+        if options.optmask & c_ares_sys::ARES_OPT_EVENT_THREAD != 0 {
+            if options.pending_write_callback.is_some() {
+                return Err(Error::EFORMERR);
+            }
+            #[cfg(cares1_35)]
+            if options.query_enqueue_callback.is_some() {
+                return Err(Error::EFORMERR);
+            }
         }
         let library = LibraryGuard::acquire()?;
 
@@ -209,6 +215,12 @@ impl Channel {
             unsafe { c_ares_sys::ares_set_pending_write_cb(ares_channel, cb, data) };
             handler
         });
+        #[cfg(cares1_35)]
+        let query_enqueue_callback = options.query_enqueue_callback.map(|(cb, handler)| {
+            let data = Arc::as_ptr(&handler).cast_mut().cast();
+            unsafe { c_ares_sys::ares_set_query_enqueue_cb(ares_channel, cb, data) };
+            handler
+        });
 
         #[cfg(cares1_23)]
         let fallback_lock = (!crate::thread_safety()).then(|| ReentrantMutex::new(()));
@@ -223,6 +235,8 @@ impl Channel {
                 server_state_callback,
                 #[cfg(cares1_34)]
                 pending_write_callback,
+                #[cfg(cares1_35)]
+                query_enqueue_callback,
                 _library: library,
             }),
         };
@@ -260,6 +274,8 @@ impl Channel {
                 server_state_callback: self.inner().server_state_callback.clone(),
                 #[cfg(cares1_34)]
                 pending_write_callback: self.inner().pending_write_callback.clone(),
+                #[cfg(cares1_35)]
+                query_enqueue_callback: self.inner().query_enqueue_callback.clone(),
                 _library: library,
             }),
         })
@@ -1156,7 +1172,7 @@ unsafe extern "C" fn server_state_callback<F>(
 }
 
 #[cfg(cares1_34)]
-unsafe extern "C" fn pending_write_callback<F>(data: *mut c_void)
+unsafe extern "C" fn notify_callback<F>(data: *mut c_void)
 where
     F: Fn() + Send + Sync + 'static,
 {
@@ -1435,6 +1451,15 @@ mod tests {
         assert!(weak.upgrade().is_some());
         drop(duplicate);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(cares1_35)]
+    #[test]
+    fn query_enqueue_conflicts_with_event_thread() {
+        let mut options = Options::new();
+        options.set_event_thread(crate::EventSys::Default);
+        options.set_query_enqueue_callback(|| {});
+        assert_eq!(Channel::with_options(options).unwrap_err(), Error::EFORMERR);
     }
 
     #[cfg(cares1_27)]

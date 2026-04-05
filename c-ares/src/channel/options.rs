@@ -81,7 +81,12 @@ pub struct Options {
     #[cfg(cares1_34)]
     pub(super) pending_write_callback: Option<(
         c_ares_sys::ares_pending_write_cb,
-        Arc<super::PendingWriteCallback>,
+        Arc<super::NotifyCallback>,
+    )>,
+    #[cfg(cares1_35)]
+    pub(super) query_enqueue_callback: Option<(
+        c_ares_sys::ares_query_enqueue_cb,
+        Arc<super::NotifyCallback>,
     )>,
 }
 
@@ -106,6 +111,8 @@ impl Default for Options {
             server_state_callback: None,
             #[cfg(cares1_34)]
             pending_write_callback: None,
+            #[cfg(cares1_35)]
+            query_enqueue_callback: None,
         }
     }
 }
@@ -252,8 +259,18 @@ impl Options {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        self.pending_write_callback =
-            Some((Some(super::pending_write_callback::<F>), Arc::new(callback)));
+        self.pending_write_callback = Some((Some(super::notify_callback::<F>), Arc::new(callback)));
+        self
+    }
+
+    /// Wake the event loop when a new query is enqueued so it can recompute
+    /// the next timeout. Incompatible with the built-in event thread.
+    #[cfg(cares1_35)]
+    pub fn set_query_enqueue_callback<F>(&mut self, callback: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.query_enqueue_callback = Some((Some(super::notify_callback::<F>), Arc::new(callback)));
         self
     }
 

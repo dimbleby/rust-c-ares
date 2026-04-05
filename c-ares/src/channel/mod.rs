@@ -66,6 +66,9 @@ type ServerStateCallback = dyn Fn(&str, bool, ServerStateFlags) + Send + Sync + 
 #[cfg(cares1_34)]
 type PendingWriteCallback = dyn Fn() + Send + Sync + 'static;
 
+#[cfg(cares1_35)]
+type QueryEnqueueCallback = dyn Fn() + Send + Sync + 'static;
+
 /// A channel for name service lookups.
 pub struct Channel {
     inner: Option<OwnedChannel>,
@@ -84,6 +87,10 @@ struct OwnedChannel {
     // For ownership only.
     #[cfg(cares1_34)]
     pending_write_callback: Option<Arc<PendingWriteCallback>>,
+
+    // For ownership only.
+    #[cfg(cares1_35)]
+    query_enqueue_callback: Option<Arc<QueryEnqueueCallback>>,
 }
 
 impl Channel {
@@ -178,6 +185,8 @@ impl Channel {
                 server_state_callback: None,
                 #[cfg(cares1_34)]
                 pending_write_callback: None,
+                #[cfg(cares1_35)]
+                query_enqueue_callback: None,
             }),
         };
         Ok(channel)
@@ -218,6 +227,8 @@ impl Channel {
                 server_state_callback: self.inner().server_state_callback.clone(),
                 #[cfg(cares1_34)]
                 pending_write_callback: self.inner().pending_write_callback.clone(),
+                #[cfg(cares1_35)]
+                query_enqueue_callback: self.inner().query_enqueue_callback.clone(),
             }),
         };
         Ok(channel)
@@ -431,6 +442,28 @@ impl Channel {
             );
         }
         self.inner.as_mut().unwrap().pending_write_callback = Some(boxed_callback);
+        self
+    }
+
+    /// Set a callback function to be invoked when a new query is enqueued.
+    ///
+    /// This allows an external event loop to wake up immediately when new work
+    /// is submitted, rather than waiting for the next poll timeout.
+    #[cfg(cares1_35)]
+    pub fn set_query_enqueue_callback<F>(&mut self, callback: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let boxed_callback = Arc::new(callback);
+        let data = Arc::as_ptr(&boxed_callback).cast_mut().cast();
+        unsafe {
+            c_ares_sys::ares_set_query_enqueue_cb(
+                self.as_raw(),
+                Some(query_enqueue_callback::<F>),
+                data,
+            )
+        }
+        self.inner.as_mut().unwrap().query_enqueue_callback = Some(boxed_callback);
         self
     }
 
@@ -1179,6 +1212,16 @@ where
     callback::invoke(handler);
 }
 
+#[cfg(cares1_35)]
+unsafe extern "C" fn query_enqueue_callback<F>(data: *mut c_void)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let handler = data.cast::<F>();
+    let handler = unsafe { &*handler };
+    callback::invoke(handler);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1457,6 +1500,15 @@ mod tests {
         let mut channel = Channel::new().unwrap();
         channel.set_pending_write_callback(|| {
             // Callback for pending writes
+        });
+    }
+
+    #[cfg(cares1_35)]
+    #[test]
+    fn channel_set_query_enqueue_callback() {
+        let mut channel = Channel::new().unwrap();
+        channel.set_query_enqueue_callback(|| {
+            // Callback for query enqueue
         });
     }
 

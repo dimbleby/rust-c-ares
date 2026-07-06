@@ -15,6 +15,7 @@
   dropped from a c-ares callback.
 - `Channel::servers()` now returns a `Result` to distinguish retrieval
   failure from an empty server list.
+- Add `DnsRr::set_ttl`
 
 ## 13.1.0 (20 October 2026)
 

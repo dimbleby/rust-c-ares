@@ -9,6 +9,8 @@
   `Channel::process_fds()` (c-ares 1.34 and later) instead.
 - Defer destruction of a channel using the built-in event thread when it is
   dropped from a c-ares callback.
+- `Channel::servers()` now returns a `Result` to distinguish retrieval
+  failure from an empty server list.
 
 ## 13.1.0 (20 October 2026)
 

@@ -312,8 +312,13 @@ impl Channel {
     ///
     /// Each entry is in `host[:port]` format, matching what [`set_servers`](Self::set_servers)
     /// accepts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UNKNOWN`] if c-ares cannot retrieve the list and does
+    /// not report the cause.
     #[cfg(cares1_24)]
-    pub fn servers(&self) -> Vec<String> {
+    pub fn servers(&self) -> Result<Vec<String>> {
         let csv = unsafe { c_ares_sys::ares_get_servers_csv(self.as_raw()) };
         Self::parse_servers_csv(csv)
     }
@@ -321,17 +326,17 @@ impl Channel {
     // Parse the result of `ares_get_servers_csv()` into a list of servers,
     // taking ownership of (and freeing) the c-ares-allocated string.
     #[cfg(cares1_24)]
-    fn parse_servers_csv(csv: *mut c_char) -> Vec<String> {
-        // `ares_get_servers_csv()` returns NULL on allocation failure.
+    fn parse_servers_csv(csv: *mut c_char) -> Result<Vec<String>> {
+        // The C getter returns NULL on failure without a status code.
         if csv.is_null() {
-            return Vec::new();
+            return Err(Error::UNKNOWN);
         }
         let csv = AresString::new(csv);
         let csv: &str = &csv;
         if csv.is_empty() {
-            Vec::new()
+            Ok(Vec::new())
         } else {
-            csv.split(',').map(String::from).collect()
+            Ok(csv.split(',').map(String::from).collect())
         }
     }
 
@@ -1324,10 +1329,11 @@ mod tests {
 
     #[cfg(cares1_24)]
     #[test]
-    fn parse_servers_csv_null_is_empty() {
-        // ares_get_servers_csv() returns NULL on allocation failure; this must
-        // not dereference the null pointer.
-        assert!(Channel::parse_servers_csv(std::ptr::null_mut()).is_empty());
+    fn parse_servers_csv_null_is_error() {
+        assert_eq!(
+            Channel::parse_servers_csv(ptr::null_mut()),
+            Err(Error::UNKNOWN)
+        );
     }
 
     #[cfg(cares1_24)]
@@ -1335,7 +1341,7 @@ mod tests {
     fn channel_servers_round_trip() {
         let mut channel = Channel::new().unwrap();
         channel.set_servers(["8.8.8.8:53"]).unwrap();
-        let servers = channel.servers();
+        let servers = channel.servers().unwrap();
         assert!(servers.iter().any(|s| s.contains("8.8.8.8")));
     }
 
@@ -1366,7 +1372,7 @@ mod tests {
     fn channel_servers() {
         let mut channel = Channel::new().unwrap();
         channel.set_servers(["8.8.8.8"]).unwrap();
-        let servers = channel.servers();
+        let servers = channel.servers().unwrap();
         assert!(!servers.is_empty());
     }
 
@@ -1375,7 +1381,7 @@ mod tests {
     fn channel_servers_empty() {
         let mut channel = Channel::new().unwrap();
         channel.set_servers(Vec::<&str>::new()).unwrap();
-        let servers = channel.servers();
+        let servers = channel.servers().unwrap();
         assert!(servers.is_empty());
     }
 

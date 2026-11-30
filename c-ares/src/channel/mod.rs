@@ -234,12 +234,6 @@ impl Channel {
         unsafe { c_ares_sys::ares_process_fd(self.ares_channel, rfd, wfd) }
     }
 
-    /// Handle input and output events associated with the specified file descriptors (sockets).
-    /// Also handles timeouts associated with the `Channel`.
-    pub fn process(&mut self, read_fds: &mut c_types::fd_set, write_fds: &mut c_types::fd_set) {
-        unsafe { c_ares_sys::ares_process(self.ares_channel, read_fds, write_fds) }
-    }
-
     /// Process events on multiple file descriptors based on the event mask associated with each
     /// file descriptor.  Recommended over calling `process_fd()` multiple times since it would
     /// trigger additional logic such as timeout processing on each call.
@@ -277,12 +271,6 @@ impl Channel {
             )
         };
         Sockets::new(socks, bitmask as u32)
-    }
-
-    /// Retrieve the set of socket descriptors which the calling application should wait on for
-    /// reading and / or writing.
-    pub fn fds(&self, read_fds: &mut c_types::fd_set, write_fds: &mut c_types::fd_set) -> u32 {
-        unsafe { c_ares_sys::ares_fds(self.ares_channel, read_fds, write_fds) as u32 }
     }
 
     /// Set the list of servers to contact, instead of the servers specified in resolv.conf or the
@@ -1366,19 +1354,6 @@ mod tests {
     }
 
     #[test]
-    fn channel_fds() {
-        use std::mem::MaybeUninit;
-        let channel = Channel::new().unwrap();
-        unsafe {
-            let mut read_fds: c_types::fd_set = MaybeUninit::zeroed().assume_init();
-            let mut write_fds: c_types::fd_set = MaybeUninit::zeroed().assume_init();
-            let nfds = channel.fds(&mut read_fds, &mut write_fds);
-            // No queries started, so should be 0
-            assert_eq!(nfds, 0);
-        }
-    }
-
-    #[test]
     fn set_servers_invalid() {
         let mut channel = Channel::new().unwrap();
         // Invalid server format
@@ -1414,17 +1389,6 @@ mod tests {
         channel.set_pending_write_callback(|| {
             // Callback for pending writes
         });
-    }
-
-    #[test]
-    fn channel_process() {
-        use std::mem::MaybeUninit;
-        let mut channel = Channel::new().unwrap();
-        unsafe {
-            let mut read_fds: c_types::fd_set = MaybeUninit::zeroed().assume_init();
-            let mut write_fds: c_types::fd_set = MaybeUninit::zeroed().assume_init();
-            channel.process(&mut read_fds, &mut write_fds);
-        }
     }
 
     #[cfg(cares1_27)]

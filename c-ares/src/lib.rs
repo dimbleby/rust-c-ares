@@ -12,25 +12,20 @@
 //! Direct usage without the event thread requires you to pay attention to `c-ares` as it tells you
 //! which file descriptors it cares about, and to poll for activity on those file descriptors:
 //!
-//! - Create a `Channel`.
+//! - Set a socket-state callback with [`Options::set_socket_state_callback`] to track which
+//!   sockets to poll for read or write readiness. Then create a [`Channel`] with those options.
 //!
 //! - Make queries on the `Channel`.  Queries all take callbacks, which will be called when the
 //!   query completes.
 //!
-//! - Have `c-ares` tell you what file descriptors to listen on for read and / or write events.
-//!   You can do this either by providing a callback, which is called whenever the set of
-//!   interesting file descriptors changes, or by querying the `Channel` directly either with
-//!   `sockets()` or with `fds()`.
+//! - Poll the sockets reported by the callback. Use [`Channel::timeout`] to determine how long
+//!   to wait.
 //!
-//! - Do as `c-ares` asks.  That is, listen for the events that it requests, on the file
-//!   descriptors that it cares about.
+//! - When a socket becomes readable or writable, report it to [`Channel::process_fd`].
+//!   With c-ares 1.34 and later, use `Channel::process_fds` to report multiple events at once.
 //!
-//! - When a file descriptor becomes readable or writable, call either `process_fd()` or
-//!   `process()` on the `Channel` to tell `c-ares` what has happened.
-//!
-//! - If you have queries pending and don't see events happening, you still need to call either
-//!   `process_fd()` or `process()` at some point anyway - to give `c-ares` an opportunity to
-//!   process any requests that have timed out.
+//! - If the wait times out without any socket events, call `channel.process_fd(None, None)`
+//!   to let c-ares process expired requests.
 #![deny(missing_docs)]
 
 #[macro_use]

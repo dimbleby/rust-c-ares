@@ -95,7 +95,7 @@ impl BlockingResolver {
     /// Each entry is in `host[:port]` format, matching what [`set_servers`](Self::set_servers)
     /// accepts.
     #[cfg(cares1_24)]
-    pub fn servers(&self) -> Vec<String> {
+    pub fn servers(&self) -> c_ares::Result<Vec<String>> {
         self.inner.servers()
     }
 
@@ -533,7 +533,7 @@ mod tests {
     fn blocking_resolver_servers() {
         let resolver = BlockingResolver::new().unwrap();
         let _ = resolver.set_servers(["8.8.8.8"]);
-        let servers = resolver.servers();
+        let servers = resolver.servers().unwrap();
         assert!(!servers.is_empty());
     }
 

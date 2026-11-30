@@ -3,6 +3,8 @@
 ## Unreleased
 
 - set_query_cache_max_ttl now accepts a `Duration`
+- `servers()` now returns a `Result` on all resolvers to distinguish
+  retrieval failure from an empty server list.
 
 ## 12.1.0 (20 October 2026)
 

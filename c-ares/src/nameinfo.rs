@@ -1,8 +1,8 @@
 use core::ffi::{c_char, c_int, c_void};
 use std::{fmt, str};
 
+use crate::callback;
 use crate::error::{Error, Result};
-use crate::panic;
 use crate::utils::{c_string_as_str_unchecked, hostname_as_str};
 
 /// The result of a successful name-info lookup.
@@ -58,5 +58,5 @@ pub(crate) unsafe extern "C" fn get_name_info_callback<F>(
         Err(Error::from(status))
     };
     let handler = unsafe { Box::from_raw(arg.cast::<F>()) };
-    panic::abort_on_panic(|| handler(result));
+    callback::invoke(|| handler(result));
 }

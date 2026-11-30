@@ -7,6 +7,8 @@
   functions can access an `fd_set` out of bounds.
   Use `Options::set_socket_state_callback()` with `Channel::process_fd()` or
   `Channel::process_fds()` (c-ares 1.34 and later) instead.
+- Defer destruction of a channel using the built-in event thread when it is
+  dropped from a c-ares callback.
 
 ## 13.1.0 (20 October 2026)
 

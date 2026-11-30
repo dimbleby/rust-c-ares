@@ -49,6 +49,6 @@ macro_rules! ares_callback {
             Err(Error::from($status))
         };
         let handler = unsafe { Box::from_raw($arg) };
-        panic::abort_on_panic(|| handler(result));
+        $crate::callback::invoke(|| handler(result));
     }};
 }

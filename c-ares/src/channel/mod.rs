@@ -24,6 +24,7 @@ use crate::a::AResults;
 use crate::aaaa::AAAAResults;
 use crate::addrinfo::{AddrInfoHints, AddrInfoResults, get_addrinfo_callback};
 use crate::caa::CAAResults;
+use crate::callback;
 use crate::cname::CNameResults;
 #[cfg(cares1_28)]
 use crate::dns::callback::dnsrec_callback;
@@ -39,7 +40,6 @@ use crate::nameinfo::{NameInfoResult, get_name_info_callback};
 use crate::naptr::NAPTRResults;
 use crate::ni_flags::NIFlags;
 use crate::ns::NSResults;
-use crate::panic;
 use crate::ptr::PTRResults;
 use crate::query::{query_callback, raw_query_callback};
 use crate::record::QueryRecord;
@@ -68,10 +68,11 @@ type PendingWriteCallback = dyn Fn() + Send + Sync + 'static;
 
 /// A channel for name service lookups.
 pub struct Channel {
-    // The `ares_` prefix mirrors the FFI type name; the apparent name overlap
-    // with the struct is deliberate.
-    #[allow(clippy::struct_field_names)]
-    ares_channel: c_ares_sys::ares_channel,
+    inner: Option<OwnedChannel>,
+}
+
+struct OwnedChannel {
+    raw: ptr::NonNull<c_ares_sys::ares_channel_t>,
 
     // For ownership only.
     socket_state_callback: Option<Arc<SocketStateCallback>>,
@@ -86,6 +87,10 @@ pub struct Channel {
 }
 
 impl Channel {
+    fn inner(&self) -> &OwnedChannel {
+        self.inner.as_ref().unwrap()
+    }
+
     /// Returns the raw `ares_channel` pointer.
     ///
     /// # Safety
@@ -94,7 +99,7 @@ impl Channel {
     /// Callers must ensure that any use of the pointer is compatible with
     /// concurrent access (e.g. only call thread-safe c-ares functions).
     pub fn as_raw(&self) -> c_ares_sys::ares_channel {
-        self.ares_channel
+        self.inner().raw.as_ptr()
     }
 
     /// Create a new channel for name service lookups, with default `Options`.
@@ -166,12 +171,14 @@ impl Channel {
         }
 
         let channel = Channel {
-            ares_channel,
-            socket_state_callback: options.socket_state_callback,
-            #[cfg(cares1_29)]
-            server_state_callback: None,
-            #[cfg(cares1_34)]
-            pending_write_callback: None,
+            inner: Some(OwnedChannel {
+                raw: ptr::NonNull::new(ares_channel).expect("successful ares_init_options"),
+                socket_state_callback: options.socket_state_callback,
+                #[cfg(cares1_29)]
+                server_state_callback: None,
+                #[cfg(cares1_34)]
+                pending_write_callback: None,
+            }),
         };
         Ok(channel)
     }
@@ -179,7 +186,7 @@ impl Channel {
     /// Reinitialize a channel from system configuration.
     #[cfg(cares1_22)]
     pub fn reinit(&mut self) -> Result<&mut Self> {
-        let rc = unsafe { c_ares_sys::ares_reinit(self.ares_channel) };
+        let rc = unsafe { c_ares_sys::ares_reinit(self.as_raw()) };
         status_to_result(rc)?;
         Ok(self)
     }
@@ -196,28 +203,22 @@ impl Channel {
         }
 
         let mut ares_channel = ptr::null_mut();
-        let rc = unsafe { c_ares_sys::ares_dup(&raw mut ares_channel, self.ares_channel) };
+        let rc = unsafe { c_ares_sys::ares_dup(&raw mut ares_channel, self.as_raw()) };
         if rc != c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
             unsafe { c_ares_sys::ares_library_cleanup() }
             return Err(Error::from(rc));
         }
 
-        let socket_state_callback = self.socket_state_callback.clone();
-
-        #[cfg(cares1_29)]
-        let server_state_callback = self.server_state_callback.clone();
-
-        #[cfg(cares1_34)]
-        let pending_write_callback = self.pending_write_callback.clone();
-
         let channel = Channel {
-            ares_channel,
-            socket_state_callback,
-            #[cfg(cares1_29)]
-            server_state_callback,
-            #[cfg(cares1_34)]
-            pending_write_callback,
+            inner: Some(OwnedChannel {
+                raw: ptr::NonNull::new(ares_channel).expect("successful ares_dup"),
+                socket_state_callback: self.inner().socket_state_callback.clone(),
+                #[cfg(cares1_29)]
+                server_state_callback: self.inner().server_state_callback.clone(),
+                #[cfg(cares1_34)]
+                pending_write_callback: self.inner().pending_write_callback.clone(),
+            }),
         };
         Ok(channel)
     }
@@ -231,7 +232,7 @@ impl Channel {
     pub fn process_fd(&mut self, read_fd: Option<Socket>, write_fd: Option<Socket>) {
         let rfd = read_fd.unwrap_or(c_ares_sys::ARES_SOCKET_BAD);
         let wfd = write_fd.unwrap_or(c_ares_sys::ARES_SOCKET_BAD);
-        unsafe { c_ares_sys::ares_process_fd(self.ares_channel, rfd, wfd) }
+        unsafe { c_ares_sys::ares_process_fd(self.as_raw(), rfd, wfd) }
     }
 
     /// Process events on multiple file descriptors based on the event mask associated with each
@@ -241,7 +242,7 @@ impl Channel {
     pub fn process_fds(&mut self, events: &[FdEvents], flags: ProcessFlags) -> Result<()> {
         let rc = unsafe {
             c_ares_sys::ares_process_fds(
-                self.ares_channel,
+                self.as_raw(),
                 events.as_ptr().cast(),
                 events.len(),
                 flags.bits(),
@@ -265,7 +266,7 @@ impl Channel {
         let mut socks = [0; c_ares_sys::ARES_GETSOCK_MAXNUM];
         let bitmask = unsafe {
             c_ares_sys::ares_getsock(
-                self.ares_channel,
+                self.as_raw(),
                 socks.as_mut_ptr(),
                 c_ares_sys::ARES_GETSOCK_MAXNUM as i32,
             )
@@ -298,9 +299,8 @@ impl Channel {
             servers_csv.push_str(s.as_ref());
         }
         let c_servers = CString::new(servers_csv).map_err(|_| Error::EBADSTR)?;
-        let ares_rc = unsafe {
-            c_ares_sys::ares_set_servers_ports_csv(self.ares_channel, c_servers.as_ptr())
-        };
+        let ares_rc =
+            unsafe { c_ares_sys::ares_set_servers_ports_csv(self.as_raw(), c_servers.as_ptr()) };
         if ares_rc == c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             Ok(self)
         } else {
@@ -314,7 +314,7 @@ impl Channel {
     /// accepts.
     #[cfg(cares1_24)]
     pub fn servers(&self) -> Vec<String> {
-        let csv = unsafe { c_ares_sys::ares_get_servers_csv(self.ares_channel) };
+        let csv = unsafe { c_ares_sys::ares_get_servers_csv(self.as_raw()) };
         Self::parse_servers_csv(csv)
     }
 
@@ -337,7 +337,7 @@ impl Channel {
 
     /// Set the local IPv4 address from which to make queries.
     pub fn set_local_ipv4(&mut self, ipv4: Ipv4Addr) -> &mut Self {
-        unsafe { c_ares_sys::ares_set_local_ip4(self.ares_channel, u32::from(ipv4)) }
+        unsafe { c_ares_sys::ares_set_local_ip4(self.as_raw(), u32::from(ipv4)) }
         self
     }
 
@@ -345,7 +345,7 @@ impl Channel {
     pub fn set_local_ipv6(&mut self, ipv6: Ipv6Addr) -> &mut Self {
         let in6_addr = ipv6_as_in6_addr(&ipv6);
         unsafe {
-            c_ares_sys::ares_set_local_ip6(self.ares_channel, ptr::from_ref(&in6_addr).cast());
+            c_ares_sys::ares_set_local_ip6(self.as_raw(), ptr::from_ref(&in6_addr).cast());
         }
         self
     }
@@ -353,7 +353,7 @@ impl Channel {
     /// Set the local device from which to make queries.
     pub fn set_local_device(&mut self, device: &str) -> Result<&mut Self> {
         let c_dev = CString::new(device).map_err(|_| Error::EBADSTR)?;
-        unsafe { c_ares_sys::ares_set_local_dev(self.ares_channel, c_dev.as_ptr()) }
+        unsafe { c_ares_sys::ares_set_local_dev(self.as_raw(), c_dev.as_ptr()) }
         Ok(self)
     }
 
@@ -376,8 +376,7 @@ impl Channel {
             sortlist_str.push_str(s.as_ref());
         }
         let c_sortlist = CString::new(sortlist_str).map_err(|_| Error::EBADSTR)?;
-        let ares_rc =
-            unsafe { c_ares_sys::ares_set_sortlist(self.ares_channel, c_sortlist.as_ptr()) };
+        let ares_rc = unsafe { c_ares_sys::ares_set_sortlist(self.as_raw(), c_sortlist.as_ptr()) };
         if ares_rc == c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             Ok(self)
         } else {
@@ -401,12 +400,12 @@ impl Channel {
         let data = Arc::as_ptr(&boxed_callback).cast_mut().cast();
         unsafe {
             c_ares_sys::ares_set_server_state_callback(
-                self.ares_channel,
+                self.as_raw(),
                 Some(server_state_callback::<F>),
                 data,
             );
         }
-        self.server_state_callback = Some(boxed_callback);
+        self.inner.as_mut().unwrap().server_state_callback = Some(boxed_callback);
         self
     }
 
@@ -421,12 +420,12 @@ impl Channel {
         let data = Arc::as_ptr(&boxed_callback).cast_mut().cast();
         unsafe {
             c_ares_sys::ares_set_pending_write_cb(
-                self.ares_channel,
+                self.as_raw(),
                 Some(pending_write_callback::<F>),
                 data,
             );
         }
-        self.pending_write_callback = Some(boxed_callback);
+        self.inner.as_mut().unwrap().pending_write_callback = Some(boxed_callback);
         self
     }
 
@@ -685,7 +684,7 @@ impl Channel {
         F: FnOnce(Result<R>) + Send + 'static,
     {
         ares_query!(
-            self.ares_channel,
+            self.as_raw(),
             name,
             DnsClass::IN,
             R::QUERY_TYPE,
@@ -700,7 +699,7 @@ impl Channel {
         F: FnOnce(Result<R>) + Send + 'static,
     {
         ares_search!(
-            self.ares_channel,
+            self.as_raw(),
             name,
             DnsClass::IN,
             R::QUERY_TYPE,
@@ -738,7 +737,7 @@ impl Channel {
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_gethostbyaddr(
-                self.ares_channel,
+                self.as_raw(),
                 c_addr,
                 length as i32,
                 family as i32,
@@ -762,7 +761,7 @@ impl Channel {
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_gethostbyname(
-                self.ares_channel,
+                self.as_raw(),
                 c_name.as_ptr(),
                 family as i32,
                 Some(get_host_callback::<F>),
@@ -799,7 +798,7 @@ impl Channel {
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_getnameinfo(
-                self.ares_channel,
+                self.as_raw(),
                 c_addr,
                 length as c_ares_sys::ares_socklen_t,
                 flags.bits(),
@@ -836,7 +835,7 @@ impl Channel {
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_getaddrinfo(
-                self.ares_channel,
+                self.as_raw(),
                 c_name.as_ptr(),
                 c_service.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 &raw const c_hints,
@@ -859,7 +858,7 @@ impl Channel {
         F: FnOnce(Result<&[u8]>) + Send + 'static,
     {
         ares_query!(
-            self.ares_channel,
+            self.as_raw(),
             name,
             c_int::from(dns_class),
             c_int::from(query_type),
@@ -881,7 +880,7 @@ impl Channel {
         F: FnOnce(Result<&[u8]>) + Send + 'static,
     {
         ares_search!(
-            self.ares_channel,
+            self.as_raw(),
             name,
             c_int::from(dns_class),
             c_int::from(query_type),
@@ -924,7 +923,7 @@ impl Channel {
         let c_arg = Box::into_raw(Box::new(handler));
         let status = unsafe {
             c_ares_sys::ares_send_dnsrec(
-                self.ares_channel,
+                self.as_raw(),
                 dnsrec.as_raw(),
                 Some(dnsrec_callback::<F>),
                 c_arg.cast(),
@@ -978,7 +977,7 @@ impl Channel {
         let c_arg = Box::into_raw(Box::new(handler));
         let status = unsafe {
             c_ares_sys::ares_query_dnsrec(
-                self.ares_channel,
+                self.as_raw(),
                 c_name.as_ptr(),
                 dns_class.into(),
                 query_type.into(),
@@ -1021,7 +1020,7 @@ impl Channel {
         let c_arg = Box::into_raw(Box::new(handler));
         let status = unsafe {
             c_ares_sys::ares_search_dnsrec(
-                self.ares_channel,
+                self.as_raw(),
                 dnsrec.as_raw(),
                 Some(dnsrec_callback::<F>),
                 c_arg.cast(),
@@ -1036,13 +1035,13 @@ impl Channel {
     /// Callbacks will be invoked for each pending query, passing a result
     /// `Err(Error::ECANCELLED)`.
     pub fn cancel(&mut self) {
-        unsafe { c_ares_sys::ares_cancel(self.ares_channel) }
+        unsafe { c_ares_sys::ares_cancel(self.as_raw()) }
     }
 
     /// Kick c-ares to process a pending write.
     #[cfg(cares1_34)]
     pub fn process_pending_write(&mut self) {
-        unsafe { c_ares_sys::ares_process_pending_write(self.ares_channel) }
+        unsafe { c_ares_sys::ares_process_pending_write(self.as_raw()) }
     }
 
     /// Return the maximum time to wait before processing timeouts.
@@ -1069,7 +1068,7 @@ impl Channel {
             tv_sec: 0,
             tv_usec: 0,
         };
-        let result = unsafe { c_ares_sys::ares_timeout(self.ares_channel, maxtv_ptr, &raw mut tv) };
+        let result = unsafe { c_ares_sys::ares_timeout(self.as_raw(), maxtv_ptr, &raw mut tv) };
         unsafe { result.as_ref() }
             .map(|tv| Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32) * 1000))
     }
@@ -1084,7 +1083,7 @@ impl Channel {
             None => -1,
             Some(d) => d.as_millis().try_into().unwrap_or(c_int::MAX),
         };
-        let rc = unsafe { c_ares_sys::ares_queue_wait_empty(self.ares_channel, timeout_ms) };
+        let rc = unsafe { c_ares_sys::ares_queue_wait_empty(self.as_raw(), timeout_ms) };
         status_to_result(rc)
     }
 
@@ -1095,22 +1094,34 @@ impl Channel {
     /// reflected in this number.
     #[cfg(cares1_27)]
     pub fn queue_active_queries(&self) -> usize {
-        unsafe { c_ares_sys::ares_queue_active_queries(self.ares_channel) }
+        unsafe { c_ares_sys::ares_queue_active_queries(self.as_raw()) }
     }
 }
 
 impl Drop for Channel {
     fn drop(&mut self) {
-        unsafe { c_ares_sys::ares_destroy(self.ares_channel) }
-        {
-            let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
-            unsafe { c_ares_sys::ares_library_cleanup() }
+        if callback::in_callback() {
+            // Even when we drive I/O ourselves, c-ares can invoke callbacks on a reinit thread.
+            // Destroy elsewhere so the callback thread doesn't try to join itself.
+            // If spawning fails, leak rather than destroy here.
+            let channel = mem::ManuallyDrop::new(self.inner.take().unwrap());
+            let _ = std::thread::Builder::new()
+                .name("c-ares-cleanup".into())
+                .spawn(move || drop(mem::ManuallyDrop::into_inner(channel)));
         }
     }
 }
 
-unsafe impl Send for Channel {}
-unsafe impl Sync for Channel {}
+impl Drop for OwnedChannel {
+    fn drop(&mut self) {
+        unsafe { c_ares_sys::ares_destroy(self.raw.as_ptr()) }
+        let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
+        unsafe { c_ares_sys::ares_library_cleanup() }
+    }
+}
+
+unsafe impl Send for OwnedChannel {}
+unsafe impl Sync for OwnedChannel {}
 
 impl fmt::Debug for Channel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1128,7 +1139,7 @@ unsafe extern "C" fn socket_state_callback<F>(
 {
     let handler = data.cast::<F>();
     let handler = unsafe { &*handler };
-    panic::abort_on_panic(|| handler(socket_fd, readable != 0, writable != 0));
+    callback::invoke(|| handler(socket_fd, readable != 0, writable != 0));
 }
 
 #[cfg(cares1_29)]
@@ -1143,7 +1154,7 @@ unsafe extern "C" fn server_state_callback<F>(
     let handler = data.cast::<F>();
     let handler = unsafe { &*handler };
     let server = unsafe { c_string_as_str_unchecked(server_string) };
-    panic::abort_on_panic(|| {
+    callback::invoke(|| {
         handler(
             server,
             success != c_ares_sys::ares_bool_t::ARES_FALSE,
@@ -1159,7 +1170,7 @@ where
 {
     let handler = data.cast::<F>();
     let handler = unsafe { &*handler };
-    panic::abort_on_panic(handler);
+    callback::invoke(handler);
 }
 
 #[cfg(test)]
@@ -1179,6 +1190,57 @@ mod tests {
         options.set_flags(crate::Flags::STAYOPEN).set_tries(2);
         let channel = Channel::with_options(options);
         assert!(channel.is_ok());
+    }
+
+    #[test]
+    fn channel_drop_from_callback_defers_cleanup() {
+        check_channel_drop_from_callback(&Channel::new().unwrap());
+    }
+
+    #[cfg(cares1_26)]
+    #[test]
+    fn channel_drop_from_callback_defers_event_thread_cleanup() {
+        if crate::thread_safety() {
+            let mut options = Options::new();
+            options.set_event_thread(crate::EventSys::Default);
+            check_channel_drop_from_callback(&Channel::with_options(options).unwrap());
+        }
+    }
+
+    fn check_channel_drop_from_callback(channel: &Channel) {
+        use std::sync::mpsc;
+        use std::thread;
+
+        struct DropProbe(mpsc::Sender<(thread::ThreadId, bool)>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .send((thread::current().id(), callback::in_callback()));
+            }
+        }
+
+        let caller = thread::current().id();
+
+        for from_callback in [false, true] {
+            let mut clone = channel.try_clone().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let probe = DropProbe(tx);
+            clone.inner.as_mut().unwrap().socket_state_callback = Some(Arc::new(move |_, _, _| {
+                let _ = &probe;
+            }));
+
+            if from_callback {
+                callback::invoke(move || drop(clone));
+            } else {
+                drop(clone);
+            }
+
+            let (cleanup_thread, in_callback) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(cleanup_thread != caller, from_callback);
+            assert!(!in_callback);
+        }
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use bitflags::bitflags;
 use itertools::Itertools;
 
+use crate::callback;
 use crate::error::{Error, Result};
-use crate::panic;
 use crate::types::AddressFamily;
 use crate::utils::{hostname_as_str, ipv4_from_in_addr, ipv6_from_in6_addr, sockaddr_in6_scope_id};
 
@@ -346,7 +346,7 @@ pub(crate) unsafe extern "C" fn get_addrinfo_callback<F>(
         Err(Error::from(status))
     };
     let handler = unsafe { Box::from_raw(arg.cast::<F>()) };
-    panic::abort_on_panic(|| handler(result));
+    callback::invoke(|| handler(result));
 }
 
 #[cfg(test)]

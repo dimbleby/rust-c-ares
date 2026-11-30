@@ -2,8 +2,8 @@ use core::ffi::c_void;
 use std::mem::ManuallyDrop;
 
 use super::DnsRecord;
+use crate::callback;
 use crate::error::{Error, Result};
-use crate::panic;
 
 pub(crate) unsafe extern "C" fn dnsrec_callback<F>(
     arg: *mut c_void,
@@ -15,7 +15,7 @@ pub(crate) unsafe extern "C" fn dnsrec_callback<F>(
 {
     let handler = unsafe { Box::from_raw(arg.cast::<F>()) };
 
-    panic::abort_on_panic(|| {
+    callback::invoke(|| {
         if let Ok(err) = Error::try_from(status) {
             handler(Err(err));
         } else {

@@ -34,6 +34,7 @@ mod a;
 mod aaaa;
 mod addrinfo;
 mod caa;
+mod callback;
 mod channel;
 mod cname;
 #[cfg(cares1_28)]
@@ -48,7 +49,6 @@ mod nameinfo;
 mod naptr;
 mod ni_flags;
 mod ns;
-mod panic;
 mod ptr;
 mod query;
 mod record;

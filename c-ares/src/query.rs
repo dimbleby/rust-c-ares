@@ -1,8 +1,8 @@
 use core::ffi::{c_int, c_uchar, c_void};
 use std::slice;
 
+use crate::callback;
 use crate::error::{Error, Result};
-use crate::panic;
 use crate::record::QueryRecord;
 
 pub(crate) unsafe extern "C" fn raw_query_callback<F>(
@@ -21,7 +21,7 @@ pub(crate) unsafe extern "C" fn raw_query_callback<F>(
         Err(Error::from(status))
     };
     let handler = unsafe { Box::from_raw(arg.cast::<F>()) };
-    panic::abort_on_panic(|| handler(result));
+    callback::invoke(|| handler(result));
 }
 
 pub(crate) unsafe extern "C" fn query_callback<R, F>(

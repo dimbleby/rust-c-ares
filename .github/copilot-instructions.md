@@ -92,19 +92,10 @@ All three crates share the same feature flag structure:
 
 Build scripts detect the `c-ares` version and emit `cfg` flags like `cares1_29`, `cares1_34`, etc. Code gated behind these flags is only compiled when linked against a sufficiently new `c-ares`.
 
-The currently emitted version cfgs are: `cares1_19`, `cares1_20`, `cares1_22`, `cares1_23`, `cares1_24`, `cares1_27`, `cares1_28`, `cares1_29`, `cares1_30`, `cares1_34`.
-
 To add a new version gate:
-1. Determine the c-ares version that introduced the API. c-ares encodes versions as `(major << 16) | (minor << 8) | patch`, so e.g. 1.35.0 = `0x1_23_00`.
-2. Add the gate to the build script of each crate that uses it (`c-ares/build.rs` and/or `c-ares-resolver/build.rs`):
-   ```rust
-   println!("cargo::rustc-check-cfg=cfg(cares1_35)");
-   if version >= 0x1_23_00 {
-       println!("cargo:rustc-cfg=cares1_35");
-   }
-   ```
-   The `rustc-check-cfg` line must come before or alongside the conditional `rustc-cfg` line.
-3. Gate your new code with `#[cfg(cares1_35)]`.
+1. Determine the c-ares version that introduced the API.
+2. For a `1.x.0` release, add the minor version to the list in each build script that needs the gate. For example, add `35` for c-ares 1.35.0.
+3. Gate your new code with the corresponding cfg, e.g. `#[cfg(cares1_35)]`.
 
 ## Conventions
 

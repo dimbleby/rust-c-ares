@@ -397,31 +397,20 @@ fn query_uri() {
 #[cfg(cares1_29)]
 #[ignore = "requires network"]
 fn query_with_server_state_callback() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let resolver = Resolver::with_options(test_options()).unwrap();
-    let callback_called = Arc::new(AtomicBool::new(false));
-    let callback_called_clone = Arc::clone(&callback_called);
-
-    resolver.set_server_state_callback(move |_server, _success, _flags| {
-        callback_called_clone.store(true, Ordering::SeqCst);
-    });
-
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair_clone = Arc::clone(&pair);
 
-    resolver.query_a("google.com", move |_result| {
+    resolver.set_server_state_callback(move |_server, _success, _flags| {
         let (lock, cvar) = pair_clone.as_ref();
         *lock.lock().unwrap() = true;
         cvar.notify_one();
     });
 
+    resolver.query_a("google.com", |_result| {});
+
     assert!(
         wait_for_completion(&pair, Duration::from_secs(3)),
-        "Query did not complete"
-    );
-    assert!(
-        callback_called.load(Ordering::SeqCst),
         "Server state callback was not called"
     );
 }

@@ -143,20 +143,7 @@ fn parse_u16(data: &[u8]) -> Result<u16, OptParseError> {
 }
 
 fn parse_u16_list(data: &[u8]) -> Result<Vec<u16>, OptParseError> {
-    if !data.len().is_multiple_of(2) {
-        return Err(OptParseError(format!(
-            "u16 list length {} is not a multiple of 2",
-            data.len()
-        )));
-    }
-
-    Ok(data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(u16::from_be_bytes)
-        .collect())
+    parse_fixed_list::<2, _>(data, "u16", u16::from_be_bytes)
 }
 
 fn parse_u32(data: &[u8]) -> Result<u32, OptParseError> {
@@ -166,54 +153,31 @@ fn parse_u32(data: &[u8]) -> Result<u32, OptParseError> {
 }
 
 fn parse_u32_list(data: &[u8]) -> Result<Vec<u32>, OptParseError> {
-    if !data.len().is_multiple_of(4) {
-        return Err(OptParseError(format!(
-            "u32 list length {} is not a multiple of 4",
-            data.len()
-        )));
-    }
-
-    Ok(data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_be_bytes)
-        .collect())
+    parse_fixed_list::<4, _>(data, "u32", u32::from_be_bytes)
 }
 
 fn parse_inaddr4_list(data: &[u8]) -> Result<Vec<Ipv4Addr>, OptParseError> {
-    if !data.len().is_multiple_of(4) {
-        return Err(OptParseError(format!(
-            "IPv4 address list length {} is not a multiple of 4",
-            data.len()
-        )));
-    }
-
-    Ok(data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(Ipv4Addr::from)
-        .collect())
+    parse_fixed_list::<4, _>(data, "IPv4 address", Ipv4Addr::from)
 }
 
 fn parse_inaddr6_list(data: &[u8]) -> Result<Vec<Ipv6Addr>, OptParseError> {
-    if !data.len().is_multiple_of(16) {
+    parse_fixed_list::<16, _>(data, "IPv6 address", Ipv6Addr::from)
+}
+
+fn parse_fixed_list<const N: usize, T>(
+    data: &[u8],
+    kind: &str,
+    decode: impl FnMut([u8; N]) -> T,
+) -> Result<Vec<T>, OptParseError> {
+    let (chunks, remainder) = data.as_chunks::<N>();
+    if !remainder.is_empty() {
         return Err(OptParseError(format!(
-            "IPv6 address list length {} is not a multiple of 16",
+            "{kind} list length {} is not a multiple of {N}",
             data.len()
         )));
     }
 
-    Ok(data
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .copied()
-        .map(Ipv6Addr::from)
-        .collect())
+    Ok(chunks.iter().copied().map(decode).collect())
 }
 
 fn parse_name(data: &[u8]) -> Result<String, OptParseError> {

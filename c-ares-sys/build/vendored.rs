@@ -1,6 +1,3 @@
-extern crate cc;
-extern crate fs_extra;
-
 use std::env;
 #[cfg(not(feature = "build-cmake"))]
 use std::ffi::OsString;

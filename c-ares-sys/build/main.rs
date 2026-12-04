@@ -64,34 +64,12 @@ fn check_version(include_dirs: &[PathBuf]) {
 
     println!("cargo:version_number={version:x}");
 
-    println!("cargo::rustc-check-cfg=cfg(cares1_19)");
-    if version >= 0x1_13_00 {
-        println!("cargo:rustc-cfg=cares1_19");
-    }
-
-    println!("cargo::rustc-check-cfg=cfg(cares1_20)");
-    if version >= 0x1_14_00 {
-        println!("cargo:rustc-cfg=cares1_20");
-    }
-
-    println!("cargo::rustc-check-cfg=cfg(cares1_22)");
-    if version >= 0x1_16_00 {
-        println!("cargo:rustc-cfg=cares1_22");
-    }
-
-    println!("cargo::rustc-check-cfg=cfg(cares1_23)");
-    if version >= 0x1_17_00 {
-        println!("cargo:rustc-cfg=cares1_23");
-    }
-
-    println!("cargo::rustc-check-cfg=cfg(cares1_26)");
-    if version >= 0x1_1a_00 {
-        println!("cargo:rustc-cfg=cares1_26");
-    }
-
-    println!("cargo::rustc-check-cfg=cfg(cares1_29)");
-    if version >= 0x1_1d_00 {
-        println!("cargo:rustc-cfg=cares1_29");
+    for minor in [19, 20, 22, 23, 26, 29] {
+        let minimum = (1 << 16) | (minor << 8);
+        println!("cargo::rustc-check-cfg=cfg(cares1_{minor})");
+        if version >= minimum {
+            println!("cargo:rustc-cfg=cares1_{minor}");
+        }
     }
 }
 

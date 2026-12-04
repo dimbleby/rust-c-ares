@@ -36,19 +36,13 @@ impl<T> CAresFuture<T> {
             _resolver: resolver,
         }
     }
-
-    fn pin_get_inner(
-        self: Pin<&mut Self>,
-    ) -> Pin<&mut futures_channel::oneshot::Receiver<c_ares::Result<T>>> {
-        unsafe { self.map_unchecked_mut(|s| &mut s.inner) }
-    }
 }
 
 impl<T> Future for CAresFuture<T> {
     type Output = c_ares::Result<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        self.pin_get_inner()
+        Pin::new(&mut self.get_mut().inner)
             .poll(cx)
             .map(|result| result.unwrap_or(Err(c_ares::Error::ECANCELLED)))
     }

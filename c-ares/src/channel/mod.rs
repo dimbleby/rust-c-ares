@@ -1108,6 +1108,7 @@ impl Drop for Channel {
         if callback::in_callback() {
             // Even when we drive I/O ourselves, c-ares can invoke callbacks on a reinit thread.
             // Destroy elsewhere so the callback thread doesn't try to join itself.
+            // cf https://github.com/c-ares/c-ares/pull/1259.
             // If spawning fails, leak rather than destroy here.
             let channel = mem::ManuallyDrop::new(self.inner.take().unwrap());
             let _ = std::thread::Builder::new()

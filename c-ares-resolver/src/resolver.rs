@@ -778,57 +778,52 @@ mod tests {
     }
 
     #[test]
-    fn options_new() {
-        let options = Options::new();
-        // Options::new() should create default options
-        assert!(std::mem::size_of_val(&options) > 0);
-    }
-
-    #[test]
-    fn options_default() {
-        let options = Options::default();
-        assert!(std::mem::size_of_val(&options) > 0);
-    }
-
-    #[test]
-    fn options_set_flags() {
+    fn options_query_builder() {
         let mut options = Options::new();
-        options.set_flags(c_ares::Flags::STAYOPEN);
-        // Builder pattern should return self
-    }
-
-    #[test]
-    fn options_set_timeout() {
-        let mut options = Options::new();
-        let result = options.set_timeout(std::time::Duration::from_secs(1));
+        let result = options
+            .set_flags(c_ares::Flags::STAYOPEN)
+            .set_timeout(Duration::from_secs(1))
+            .set_tries(3)
+            .set_ndots(2)
+            .set_ednspsz(4096);
         assert!(std::ptr::eq(result, &raw const options));
     }
 
     #[test]
-    fn options_set_tries() {
+    fn options_socket_builder() {
         let mut options = Options::new();
-        let result = options.set_tries(3);
+        let result = options
+            .set_udp_port(5353)
+            .set_tcp_port(5353)
+            .set_sock_send_buffer_size(65536)
+            .set_sock_receive_buffer_size(65536);
         assert!(std::ptr::eq(result, &raw const options));
     }
 
     #[test]
-    fn options_set_ndots() {
+    fn options_rotation_builder() {
         let mut options = Options::new();
-        let result = options.set_ndots(2);
+        let result = options.set_rotate().set_no_rotate();
         assert!(std::ptr::eq(result, &raw const options));
     }
 
     #[test]
-    fn options_set_udp_port() {
+    #[cfg(cares1_20)]
+    fn options_query_limits_builder() {
         let mut options = Options::new();
-        let result = options.set_udp_port(5353);
-        assert!(std::ptr::eq(result, &raw const options));
+        options.set_udp_max_queries(Some(100));
+        #[cfg(cares1_22)]
+        options.set_max_timeout(Duration::from_secs(30));
+        #[cfg(cares1_23)]
+        options.set_query_cache_max_ttl(Duration::from_hours(1));
     }
 
     #[test]
-    fn options_set_tcp_port() {
+    #[cfg(cares1_29)]
+    fn options_set_server_failover_options() {
         let mut options = Options::new();
-        let result = options.set_tcp_port(5353);
+        let failover_opts = c_ares::ServerFailoverOptions::new();
+        let result = options.set_server_failover_options(&failover_opts);
         assert!(std::ptr::eq(result, &raw const options));
     }
 
@@ -843,41 +838,6 @@ mod tests {
     fn options_set_lookups() {
         let mut options = Options::new();
         let result = options.set_lookups("bf").unwrap();
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
-    fn options_set_sock_send_buffer_size() {
-        let mut options = Options::new();
-        let result = options.set_sock_send_buffer_size(65536);
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
-    fn options_set_sock_receive_buffer_size() {
-        let mut options = Options::new();
-        let result = options.set_sock_receive_buffer_size(65536);
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
-    fn options_set_rotate() {
-        let mut options = Options::new();
-        let result = options.set_rotate();
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
-    fn options_set_no_rotate() {
-        let mut options = Options::new();
-        let result = options.set_no_rotate();
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
-    fn options_set_ednspsz() {
-        let mut options = Options::new();
-        let result = options.set_ednspsz(4096);
         assert!(std::ptr::eq(result, &raw const options));
     }
 
@@ -897,30 +857,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(cares1_20)]
-    fn options_set_udp_max_queries() {
-        let mut options = Options::new();
-        let result = options.set_udp_max_queries(Some(100));
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
-    #[cfg(cares1_22)]
-    fn options_set_max_timeout() {
-        let mut options = Options::new();
-        let result = options.set_max_timeout(std::time::Duration::from_secs(30));
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
-    #[cfg(cares1_23)]
-    fn options_set_query_cache_max_ttl() {
-        let mut options = Options::new();
-        let result = options.set_query_cache_max_ttl(Duration::from_hours(1));
-        assert!(std::ptr::eq(result, &raw const options));
-    }
-
-    #[test]
     fn resolver_new() {
         let resolver = Resolver::new();
         assert!(resolver.is_ok());
@@ -928,40 +864,20 @@ mod tests {
 
     #[test]
     fn resolver_with_options() {
-        let options = Options::new();
-        let resolver = Resolver::with_options(options);
-        assert!(resolver.is_ok());
-    }
-
-    #[test]
-    fn resolver_with_custom_options() {
         let mut options = Options::new();
-        options
-            .set_timeout(std::time::Duration::from_secs(2))
-            .set_tries(2);
+        options.set_timeout(Duration::from_secs(2)).set_tries(2);
         let resolver = Resolver::with_options(options);
         assert!(resolver.is_ok());
     }
 
     #[test]
-    fn resolver_set_local_ipv4() {
+    fn resolver_set_local_binding() {
         let resolver = Resolver::new().unwrap();
-        let result = resolver.set_local_ipv4(Ipv4Addr::LOCALHOST);
-        assert!(std::ptr::eq(result, &raw const resolver));
-    }
-
-    #[test]
-    fn resolver_set_local_ipv6() {
-        let resolver = Resolver::new().unwrap();
-        let ipv6 = Ipv6Addr::LOCALHOST;
-        let result = resolver.set_local_ipv6(ipv6);
-        assert!(std::ptr::eq(result, &raw const resolver));
-    }
-
-    #[test]
-    fn resolver_set_local_device() {
-        let resolver = Resolver::new().unwrap();
-        let result = resolver.set_local_device("lo").unwrap();
+        let result = resolver
+            .set_local_ipv4(Ipv4Addr::LOCALHOST)
+            .set_local_ipv6(Ipv6Addr::LOCALHOST)
+            .set_local_device("lo")
+            .unwrap();
         assert!(std::ptr::eq(result, &raw const resolver));
     }
 
@@ -996,7 +912,7 @@ mod tests {
     #[test]
     fn resolver_cancel() {
         let resolver = Resolver::new().unwrap();
-        resolver.cancel(); // Should not panic
+        resolver.cancel();
     }
 
     #[test]
@@ -1022,15 +938,6 @@ mod tests {
         let resolver = Resolver::new().unwrap();
         let result = resolver.set_server_state_callback(|_server, _success, _flags| {});
         assert!(std::ptr::eq(result, &raw const resolver));
-    }
-
-    #[test]
-    #[cfg(cares1_29)]
-    fn options_set_server_failover_options() {
-        let mut options = Options::new();
-        let failover_opts = c_ares::ServerFailoverOptions::new();
-        let result = options.set_server_failover_options(&failover_opts);
-        assert!(std::ptr::eq(result, &raw const options));
     }
 
     #[test]

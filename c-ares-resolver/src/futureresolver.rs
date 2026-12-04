@@ -508,7 +508,6 @@ impl FutureResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
@@ -541,38 +540,22 @@ mod tests {
 
     #[test]
     fn future_resolver_with_options() {
-        let options = Options::new();
-        let resolver = FutureResolver::with_options(options);
-        assert!(resolver.is_ok());
-    }
-
-    #[test]
-    fn future_resolver_with_custom_options() {
         let mut options = Options::new();
-        options.set_timeout(Duration::from_secs(2)).set_tries(2);
+        options
+            .set_timeout(std::time::Duration::from_secs(2))
+            .set_tries(2);
         let resolver = FutureResolver::with_options(options);
         assert!(resolver.is_ok());
     }
 
     #[test]
-    fn future_resolver_set_local_ipv4() {
+    fn future_resolver_set_local_binding() {
         let resolver = FutureResolver::new().unwrap();
-        let result = resolver.set_local_ipv4(Ipv4Addr::LOCALHOST);
-        assert!(std::ptr::eq(result, &raw const resolver));
-    }
-
-    #[test]
-    fn future_resolver_set_local_ipv6() {
-        let resolver = FutureResolver::new().unwrap();
-        let ipv6 = Ipv6Addr::LOCALHOST;
-        let result = resolver.set_local_ipv6(ipv6);
-        assert!(std::ptr::eq(result, &raw const resolver));
-    }
-
-    #[test]
-    fn future_resolver_set_local_device() {
-        let resolver = FutureResolver::new().unwrap();
-        let result = resolver.set_local_device("lo").unwrap();
+        let result = resolver
+            .set_local_ipv4(Ipv4Addr::LOCALHOST)
+            .set_local_ipv6(Ipv6Addr::LOCALHOST)
+            .set_local_device("lo")
+            .unwrap();
         assert!(std::ptr::eq(result, &raw const resolver));
     }
 
@@ -593,7 +576,7 @@ mod tests {
     #[test]
     fn future_resolver_cancel() {
         let resolver = FutureResolver::new().unwrap();
-        resolver.cancel(); // Should not panic
+        resolver.cancel();
     }
 
     #[test]

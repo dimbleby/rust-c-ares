@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- c-types 7.0.0
+
 ## 13.0.0 (20 October 2026)
 
 - c-ares 1.34.9

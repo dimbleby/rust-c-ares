@@ -1,6 +1,8 @@
 use std::env;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
     if let Ok(version) = env::var("DEP_CARES_VERSION_NUMBER") {
         let version = u64::from_str_radix(&version, 16).unwrap();
 

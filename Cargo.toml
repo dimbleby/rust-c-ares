@@ -8,6 +8,6 @@ license = "MIT"
 repository = "https://github.com/dimbleby/rust-c-ares"
 
 [workspace.dependencies]
-c-types = "6.0.0"
+c-types = "7.0.0"
 itertools = "0.15.0"
 polling = "3.1.0"

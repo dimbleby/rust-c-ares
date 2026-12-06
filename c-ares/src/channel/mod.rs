@@ -9,12 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod options;
-mod sockets;
 
 pub use options::Options;
 #[cfg(cares1_29)]
 pub use options::ServerFailoverOptions;
-pub use sockets::{Sockets, SocketsIter};
 
 use options::SocketStateCallback;
 
@@ -249,29 +247,6 @@ impl Channel {
             )
         };
         status_to_result(rc)
-    }
-
-    /// Retrieve the set of socket descriptors which the calling application should wait on for
-    /// reading and / or writing.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let channel = c_ares::Channel::new().unwrap();
-    /// for (socket, readable, writable) in &channel.sockets() {
-    ///     println!("socket {socket}: read={readable}, write={writable}");
-    /// }
-    /// ```
-    pub fn sockets(&self) -> Sockets {
-        let mut socks = [0; c_ares_sys::ARES_GETSOCK_MAXNUM];
-        let bitmask = unsafe {
-            c_ares_sys::ares_getsock(
-                self.as_raw(),
-                socks.as_mut_ptr(),
-                c_ares_sys::ARES_GETSOCK_MAXNUM as i32,
-            )
-        };
-        Sockets::new(socks, bitmask as u32)
     }
 
     /// Set the list of servers to contact, instead of the servers specified in resolv.conf or the
@@ -948,9 +923,13 @@ impl Channel {
     /// # Examples
     ///
     /// ```no_run
-    /// use c_ares::{Channel, DnsCls, DnsRecordType, DnsRrKey, DnsSection};
+    /// use c_ares::{Channel, DnsCls, DnsRecordType, DnsRrKey, DnsSection, Options};
     ///
-    /// let mut channel = Channel::new().unwrap();
+    /// let mut options = Options::new();
+    /// options.set_socket_state_callback(|socket, readable, writable| {
+    ///     // Update the event loop's socket registrations.
+    /// });
+    /// let mut channel = Channel::with_options(options).unwrap();
     /// channel.query_dnsrec(
     ///     "example.com",
     ///     DnsCls::IN,
@@ -964,7 +943,7 @@ impl Channel {
     ///         }
     ///     },
     /// ).unwrap();
-    /// // ... drive the event loop with channel.sockets() / channel.process_fd() ...
+    /// // ... poll the registered sockets and report events with channel.process_fd() ...
     /// ```
     #[cfg(cares1_28)]
     pub fn query_dnsrec<F>(
@@ -1275,13 +1254,6 @@ mod tests {
         let mut channel = Channel::new().unwrap();
         let result = channel.set_servers(["8.8.8.8:53", "[2001:4860:4860::8888]:53"]);
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn channel_sockets() {
-        let channel = Channel::new().unwrap();
-        let sockets = channel.sockets();
-        assert_eq!(sockets.iter().count(), 0);
     }
 
     #[test]

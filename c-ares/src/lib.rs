@@ -71,7 +71,7 @@ pub use crate::addrinfo::{
 pub use crate::caa::{CAAResult, CAAResults, CAAResultsIter};
 #[cfg(cares1_29)]
 pub use crate::channel::ServerFailoverOptions;
-pub use crate::channel::{Channel, Options, Sockets, SocketsIter};
+pub use crate::channel::{Channel, Options};
 pub use crate::cname::CNameResults;
 #[cfg(cares1_28)]
 pub use crate::dns::{

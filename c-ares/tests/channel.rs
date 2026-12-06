@@ -4,7 +4,7 @@ mod common;
 
 #[cfg(cares1_29)]
 use c_ares::ServerStateFlags;
-use common::{channel, process_channel};
+use common::TestChannel;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use std::time::Duration;
 #[test]
 #[ignore = "requires network"]
 fn multiple_concurrent_queries() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let a_completed = Arc::new(AtomicBool::new(false));
     let a_completed_clone = a_completed.clone();
@@ -21,19 +21,19 @@ fn multiple_concurrent_queries() {
     let mx_completed = Arc::new(AtomicBool::new(false));
     let mx_completed_clone = mx_completed.clone();
 
-    channel.query_a("google.com", move |_result| {
+    harness.channel.query_a("google.com", move |_result| {
         a_completed_clone.store(true, Ordering::SeqCst);
     });
 
-    channel.query_aaaa("google.com", move |_result| {
+    harness.channel.query_aaaa("google.com", move |_result| {
         aaaa_completed_clone.store(true, Ordering::SeqCst);
     });
 
-    channel.query_mx("google.com", move |_result| {
+    harness.channel.query_mx("google.com", move |_result| {
         mx_completed_clone.store(true, Ordering::SeqCst);
     });
 
-    process_channel(&mut channel, Duration::from_secs(15));
+    harness.process(Duration::from_secs(15));
 
     assert!(
         a_completed.load(Ordering::SeqCst),
@@ -55,26 +55,26 @@ fn multiple_concurrent_queries() {
 fn pending_write_callback_setup() {
     use std::sync::atomic::AtomicUsize;
 
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let callback_count = Arc::new(AtomicUsize::new(0));
     let callback_count_clone = callback_count.clone();
 
     // Set the pending write callback - it may or may not be called depending on
     // whether there's pending data
-    channel.set_pending_write_callback(move || {
+    harness.channel.set_pending_write_callback(move || {
         callback_count_clone.fetch_add(1, Ordering::SeqCst);
     });
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel.query_a("google.com", move |result| {
+    harness.channel.query_a("google.com", move |result| {
         completed_clone.store(true, Ordering::SeqCst);
         let _ = result;
     });
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
 
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
     // Note: The callback may or may not be invoked - we just test that setting it works
@@ -86,12 +86,12 @@ fn pending_write_callback_setup() {
 fn server_state_callback_invoked() {
     use std::sync::atomic::AtomicUsize;
 
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let callback_count = Arc::new(AtomicUsize::new(0));
     let callback_count_clone = callback_count.clone();
 
-    channel.set_server_state_callback(
+    harness.channel.set_server_state_callback(
         move |server: &str, success: bool, flags: ServerStateFlags| {
             callback_count_clone.fetch_add(1, Ordering::SeqCst);
             // Verify callback receives valid data
@@ -110,12 +110,12 @@ fn server_state_callback_invoked() {
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel.query_a("google.com", move |result| {
+    harness.channel.query_a("google.com", move |result| {
         completed_clone.store(true, Ordering::SeqCst);
         let _ = result;
     });
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
 
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
     assert!(

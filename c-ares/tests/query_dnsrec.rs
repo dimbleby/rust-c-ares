@@ -6,7 +6,7 @@
 mod common;
 
 use c_ares::*;
-use common::{channel, process_channel};
+use common::TestChannel;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,12 +14,13 @@ use std::time::Duration;
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_a_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::A, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             let record = result.expect("Query failed");
@@ -48,19 +49,20 @@ fn query_dnsrec_a_record() {
         })
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_aaaa_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec(
             "google.com",
             DnsCls::IN,
@@ -82,19 +84,20 @@ fn query_dnsrec_aaaa_record() {
         )
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_mx_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::MX, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             let record = result.expect("Query failed");
@@ -112,19 +115,20 @@ fn query_dnsrec_mx_record() {
         })
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_txt_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec(
             "google.com",
             DnsCls::IN,
@@ -150,14 +154,14 @@ fn query_dnsrec_txt_record() {
         )
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn send_dnsrec_a_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     // Build a query manually using DnsRecord.
     let mut query = DnsRecord::new(0, DnsFlags::RD, DnsOpcode::Query, DnsRcode::NoError)
@@ -169,7 +173,8 @@ fn send_dnsrec_a_record() {
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .send_dnsrec(&query, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             let record = result.expect("send_dnsrec query failed");
@@ -187,14 +192,14 @@ fn send_dnsrec_a_record() {
         })
         .expect("send_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn search_dnsrec_a_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let mut query = DnsRecord::new(0, DnsFlags::RD, DnsOpcode::Query, DnsRcode::NoError)
         .expect("Failed to create DnsRecord");
@@ -205,7 +210,8 @@ fn search_dnsrec_a_record() {
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .search_dnsrec(&query, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             let record = result.expect("search_dnsrec query failed");
@@ -219,19 +225,20 @@ fn search_dnsrec_a_record() {
         })
         .expect("search_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn write_and_reparse_roundtrip() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::A, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             let record = result.expect("Query failed");
@@ -254,19 +261,20 @@ fn write_and_reparse_roundtrip() {
         })
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_soa_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec(
             "google.com",
             DnsCls::IN,
@@ -306,19 +314,20 @@ fn query_dnsrec_soa_record() {
         )
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_ns_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::NS, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             let record = result.expect("Query failed");
@@ -335,19 +344,20 @@ fn query_dnsrec_ns_record() {
         })
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_cname_record() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec(
             "www.google.com",
             DnsCls::IN,
@@ -380,19 +390,20 @@ fn query_dnsrec_cname_record() {
         )
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_nonexistent_domain() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec(
             "this-domain-does-not-exist-12345.invalid",
             DnsCls::IN,
@@ -404,14 +415,14 @@ fn query_dnsrec_nonexistent_domain() {
         )
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn send_dnsrec_nonexistent_domain() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let mut query = DnsRecord::new(0, DnsFlags::RD, DnsOpcode::Query, DnsRcode::NoError)
         .expect("Failed to create DnsRecord");
@@ -426,7 +437,8 @@ fn send_dnsrec_nonexistent_domain() {
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    channel
+    harness
+        .channel
         .send_dnsrec(&query, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             // Unlike query_dnsrec, send_dnsrec does NOT translate DNS
@@ -439,19 +451,20 @@ fn send_dnsrec_nonexistent_domain() {
         })
         .expect("send_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_cancel() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancelled_clone = cancelled.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::A, move |result| {
             if let Err(Error::ECANCELLED) = result {
                 cancelled_clone.store(true, Ordering::SeqCst);
@@ -459,9 +472,9 @@ fn query_dnsrec_cancel() {
         })
         .expect("query_dnsrec failed");
 
-    channel.cancel();
+    harness.channel.cancel();
 
-    process_channel(&mut channel, Duration::from_secs(1));
+    harness.process(Duration::from_secs(1));
     assert!(
         cancelled.load(Ordering::SeqCst),
         "Query should have been cancelled"
@@ -471,12 +484,13 @@ fn query_dnsrec_cancel() {
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_returns_query_id() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    let qid = channel
+    let qid = harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::A, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             result.expect("Query failed");
@@ -485,14 +499,14 @@ fn query_dnsrec_returns_query_id() {
 
     let _ = qid;
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn send_dnsrec_returns_query_id() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let mut query = DnsRecord::new(0, DnsFlags::RD, DnsOpcode::Query, DnsRcode::NoError)
         .expect("Failed to create DnsRecord");
@@ -503,7 +517,8 @@ fn send_dnsrec_returns_query_id() {
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    let qid = channel
+    let qid = harness
+        .channel
         .send_dnsrec(&query, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             result.expect("send_dnsrec query failed");
@@ -512,19 +527,20 @@ fn send_dnsrec_returns_query_id() {
 
     let _ = qid;
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }
 
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_duplicate_response() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let saved = Arc::new(std::sync::Mutex::new(None::<DnsRecord>));
     let saved_clone = saved.clone();
 
-    channel
+    harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::A, move |result| {
             let record = result.expect("Query failed");
             let dup = record.try_clone().expect("try_clone failed");
@@ -532,7 +548,7 @@ fn query_dnsrec_duplicate_response() {
         })
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
 
     // Verify the duplicated record is valid and independently usable
     // after the callback and channel processing are done.
@@ -551,13 +567,14 @@ fn query_dnsrec_duplicate_response() {
 #[test]
 #[ignore = "requires network"]
 fn query_dnsrec_response_has_additional_section() {
-    let mut channel = channel();
+    let mut harness = TestChannel::new();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
     // NS queries often return glue records in the additional section.
-    channel
+    harness
+        .channel
         .query_dnsrec("google.com", DnsCls::IN, DnsRecordType::NS, move |result| {
             completed_clone.store(true, Ordering::SeqCst);
             let record = result.expect("Query failed");
@@ -582,6 +599,6 @@ fn query_dnsrec_response_has_additional_section() {
         })
         .expect("query_dnsrec failed");
 
-    process_channel(&mut channel, Duration::from_secs(3));
+    harness.process(Duration::from_secs(3));
     assert!(completed.load(Ordering::SeqCst), "Query did not complete");
 }

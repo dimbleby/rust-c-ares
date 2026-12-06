@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Remove `Channel::sockets()`, `Sockets`, and `SocketsIter`: the underlying
+  c-ares function silently omits sockets beyond its limit of 16.
+  Use `Options::set_socket_state_callback()` with `Channel::process_fd()` or
+  `Channel::process_fds()` (c-ares 1.34 and later) instead.
 - set_query_cache_max_ttl now accepts a `Duration`
 - Remove `Channel::fds()` and `Channel::process()`: the underlying c-ares
   functions can access an `fd_set` out of bounds.

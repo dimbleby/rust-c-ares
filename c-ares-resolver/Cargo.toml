@@ -26,7 +26,6 @@ features = ["vendored"]
 c-ares = { version = "13.1.0", path = "../c-ares", default-features = false }
 c-ares-sys = { version = "13.0.0", path = "../c-ares-sys", default-features = false }
 futures-channel = "0.3.9"
-itertools.workspace = true
 polling.workspace = true
 
 [dev-dependencies]

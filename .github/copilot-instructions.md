@@ -39,7 +39,7 @@ Checkout must include submodules (`git clone --recurse-submodules` or `git submo
 - **`#![deny(missing_docs)]`** — The `c-ares` and `c-ares-resolver` crates enforce this. Every public item (type, method, variant, field) must have a doc comment or the build will fail. (`c-ares-sys` does not enforce this, as its public API is generated.)
 - **Build scripts share version-detection logic** — `c-ares/build.rs` and `c-ares-resolver/build.rs` both emit `cfg(cares1_XX)` flags. Each only needs gates for versions it actually uses; they need not be identical.
 - **CI does not use `--features vendored`** — CI tests against the system `libcares`, so version-gated code may not be exercised there. Always test locally with `--features vendored`.
-- **Shared workspace dependencies** — `c-types` and `itertools` are declared in the root `Cargo.toml` under `[workspace.dependencies]` and referenced with `workspace = true` in each crate's `Cargo.toml`.
+- **Shared workspace dependencies** — `c-types` and `polling` are declared in the root `Cargo.toml` under `[workspace.dependencies]` and inherited where needed with `workspace = true`. `itertools` is declared only in `c-ares/Cargo.toml`.
 
 ## GitHub Actions
 

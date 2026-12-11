@@ -46,6 +46,19 @@ bitflags!(
         /// https://datatracker.ietf.org/doc/html/draft-vixie-dnsext-dns0x20-00 which adds
         /// additional entropy to the request by randomizing the case of the query name.
         const DNS_0X20 = c_ares_sys::ARES_FLAG_DNS0x20;
+
+        /// Do not read c-ares or resolver environment variables: localdomain and res_options are
+        /// not applied, hostaliases is not honored, and cares_hosts is ignored even when
+        /// ares_ai_envhosts is requested.
+        ///
+        /// Useful for applications that want their resolver configuration to come only from system
+        /// configuration and explicitly set options.
+        ///
+        /// Regardless of this flag, these environment variables are always ignored when the system
+        /// reports the process as privileged via secure_getenv(3) or issetugid(2): setuid and setgid
+        /// programs, and on some systems also programs with file capabilities or that changed user
+        /// or group ids.
+        const NOENV = c_ares_sys::ARES_FLAG_NOENV;
     }
 );
 

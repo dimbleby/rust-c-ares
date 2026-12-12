@@ -5,7 +5,7 @@ use std::fmt;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod options;
@@ -53,10 +53,29 @@ use crate::utils::{
     c_string_as_str_unchecked, ipv4_as_in_addr, ipv6_as_in6_addr, socket_addrv4_as_sockaddr_in,
     socket_addrv6_as_sockaddr_in6, status_to_result,
 };
-use std::sync::Mutex;
 
-// ares_library_init is not thread-safe, so we put a lock around it.
+// c-ares library initialization and cleanup are not thread-safe.
 static ARES_LIBRARY_LOCK: Mutex<()> = Mutex::new(());
+
+struct LibraryGuard;
+
+impl LibraryGuard {
+    fn acquire() -> Result<Self> {
+        let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
+        let status = unsafe { c_ares_sys::ares_library_init(c_ares_sys::ARES_LIB_INIT_ALL) };
+        if status != c_ares_sys::ares_status_t::ARES_SUCCESS as c_int {
+            return Err(Error::from(status));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for LibraryGuard {
+    fn drop(&mut self) {
+        let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
+        unsafe { c_ares_sys::ares_library_cleanup() }
+    }
+}
 
 #[cfg(cares1_29)]
 type ServerStateCallback = dyn Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static;
@@ -82,6 +101,9 @@ struct OwnedChannel {
     // For ownership only.
     #[cfg(cares1_34)]
     pending_write_callback: Option<Arc<PendingWriteCallback>>,
+
+    // Release after destroying the channel and dropping its callbacks.
+    _library: LibraryGuard,
 }
 
 impl Channel {
@@ -123,14 +145,7 @@ impl Channel {
     /// let channel = c_ares::Channel::with_options(options).unwrap();
     /// ```
     pub fn with_options(mut options: Options) -> Result<Channel> {
-        // Initialize the library.
-        let lib_rc = {
-            let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
-            unsafe { c_ares_sys::ares_library_init(c_ares_sys::ARES_LIB_INIT_ALL) }
-        };
-        if lib_rc != c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
-            return Err(Error::from(lib_rc));
-        }
+        let library = LibraryGuard::acquire()?;
 
         // We deferred setting up domains in the options - do it now.
         let domains: Vec<_> = options.domains.iter().map(|s| s.as_ptr()).collect();
@@ -163,8 +178,6 @@ impl Channel {
             )
         };
         if channel_rc != c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
-            let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
-            unsafe { c_ares_sys::ares_library_cleanup() }
             return Err(Error::from(channel_rc));
         }
 
@@ -176,6 +189,7 @@ impl Channel {
                 server_state_callback: None,
                 #[cfg(cares1_34)]
                 pending_write_callback: None,
+                _library: library,
             }),
         };
         Ok(channel)
@@ -191,20 +205,11 @@ impl Channel {
 
     /// Duplicate a channel.
     pub fn try_clone(&self) -> Result<Channel> {
-        // Balance the ares_library_cleanup() that will run when the clone is dropped.
-        let lib_rc = {
-            let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
-            unsafe { c_ares_sys::ares_library_init(c_ares_sys::ARES_LIB_INIT_ALL) }
-        };
-        if lib_rc != c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
-            return Err(Error::from(lib_rc));
-        }
+        let library = LibraryGuard::acquire()?;
 
         let mut ares_channel = ptr::null_mut();
         let rc = unsafe { c_ares_sys::ares_dup(&raw mut ares_channel, self.as_raw()) };
         if rc != c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
-            let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
-            unsafe { c_ares_sys::ares_library_cleanup() }
             return Err(Error::from(rc));
         }
 
@@ -216,6 +221,7 @@ impl Channel {
                 server_state_callback: self.inner().server_state_callback.clone(),
                 #[cfg(cares1_34)]
                 pending_write_callback: self.inner().pending_write_callback.clone(),
+                _library: library,
             }),
         };
         Ok(channel)
@@ -1100,8 +1106,6 @@ impl Drop for Channel {
 impl Drop for OwnedChannel {
     fn drop(&mut self) {
         unsafe { c_ares_sys::ares_destroy(self.raw.as_ptr()) }
-        let _lock = ARES_LIBRARY_LOCK.lock().unwrap();
-        unsafe { c_ares_sys::ares_library_cleanup() }
     }
 }
 

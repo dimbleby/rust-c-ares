@@ -149,7 +149,10 @@ impl DnsRr {
 
     /// Retrieve an option by index: `(option_key, value_bytes)`.
     ///
-    /// Options may not have values.
+    /// If the option appears more than once, the first occurrence is returned.
+    ///
+    /// Options may not have values; an option without a value returns an
+    /// empty slice.
     pub fn get_opt(&self, key: DnsRrKey, idx: usize) -> Option<(u16, &[u8])> {
         let mut val: *const core::ffi::c_uchar = ptr::null();
         let mut val_len: usize = 0;
@@ -171,6 +174,31 @@ impl DnsRr {
                 unsafe { slice::from_raw_parts(val, val_len) }
             };
             Some((opt_key, data))
+        }
+    }
+
+    /// Retrieve an option by its option key.
+    ///
+    /// Options may not have values; an option without a value returns an
+    /// empty slice.
+    pub fn get_opt_byid(&self, key: DnsRrKey, opt: u16) -> Option<&[u8]> {
+        let mut val: *const core::ffi::c_uchar = ptr::null();
+        let mut val_len: usize = 0;
+        let found = unsafe {
+            c_ares_sys::ares_dns_rr_get_opt_byid(
+                self.as_ptr(),
+                key.into(),
+                opt,
+                &raw mut val,
+                &raw mut val_len,
+            )
+        };
+        if found != c_ares_sys::ares_bool_t::ARES_TRUE {
+            None
+        } else if val.is_null() {
+            Some(&[])
+        } else {
+            Some(unsafe { slice::from_raw_parts(val, val_len) })
         }
     }
 
@@ -547,7 +575,7 @@ mod tests {
         assert_eq!(rr.get_abin(DnsRrKey::TXT_DATA, 0).unwrap(), b"second entry");
     }
 
-    // --- Coverage: set_opt / get_opt / get_opt_count / del_opt_byid ---
+    // --- Coverage: set_opt / get_opt / get_opt_byid / get_opt_count / del_opt_byid ---
     #[test]
     fn opt_set_get_del() {
         let mut rec =
@@ -592,6 +620,13 @@ mod tests {
         assert_eq!(key1, 20);
         assert!(val1.is_empty());
 
+        assert_eq!(
+            rr.get_opt_byid(DnsRrKey::OPT_OPTIONS, 10),
+            Some(&opt_val[..])
+        );
+        assert_eq!(rr.get_opt_byid(DnsRrKey::OPT_OPTIONS, 20), Some(&[][..]));
+        assert_eq!(rr.get_opt_byid(DnsRrKey::OPT_OPTIONS, 99), None);
+
         // Out of range
         assert!(rr.get_opt(DnsRrKey::OPT_OPTIONS, 99).is_none());
 
@@ -599,6 +634,7 @@ mod tests {
         rr.del_opt_byid(DnsRrKey::OPT_OPTIONS, 10)
             .expect("del_opt_byid");
         assert_eq!(rr.get_opt_count(DnsRrKey::OPT_OPTIONS), 1);
+        assert_eq!(rr.get_opt_byid(DnsRrKey::OPT_OPTIONS, 10), None);
         let (key, _) = rr
             .get_opt(DnsRrKey::OPT_OPTIONS, 0)
             .expect("get_opt after del");

@@ -124,6 +124,29 @@ jobs:
           cargo run -p c-ares-resolver --example dnsrec
         name: Run c-ares-resolver examples
 
+  test-without-threads:
+    name: Test without c-ares threads
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Build c-ares without thread support
+        run: |
+          cmake -S c-ares-sys/c-ares -B "$RUNNER_TEMP/cares-build" \
+            -DCARES_THREADS=OFF -DCARES_SHARED=OFF -DCARES_STATIC=ON \
+            -DCARES_BUILD_TOOLS=OFF -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/cares"
+          cmake --build "$RUNNER_TEMP/cares-build" --parallel --target install
+      - name: Verify fallback configuration and run tests
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/cares/lib/pkgconfig
+        run: |
+          cargo run -p c-ares --no-default-features --example version |
+            grep -Fx 'Built with thread-safety? false'
+          cargo test --workspace --no-default-features
+
   build-cmake:
     name: Build CMake
     runs-on: ${{ matrix.os }}

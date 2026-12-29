@@ -55,16 +55,18 @@ fn multiple_concurrent_queries() {
 fn pending_write_callback_setup() {
     use std::sync::atomic::AtomicUsize;
 
-    let mut harness = TestChannel::new();
+    let mut options = c_ares::Options::new();
 
     let callback_count = Arc::new(AtomicUsize::new(0));
     let callback_count_clone = callback_count.clone();
 
-    // Set the pending write callback - it may or may not be called depending on
-    // whether there's pending data
-    harness.channel.set_pending_write_callback(move || {
+    let callback = move || {
         callback_count_clone.fetch_add(1, Ordering::SeqCst);
-    });
+    };
+    // Safety: installed before the first query and only increments a counter.
+    unsafe { options.set_pending_write_callback(callback) };
+    let mut harness = TestChannel::with_options(options).unwrap();
+    harness.channel.set_servers(["8.8.8.8"]).unwrap();
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
@@ -82,16 +84,44 @@ fn pending_write_callback_setup() {
 
 #[cfg(cares1_29)]
 #[test]
+fn duplicate_keeps_server_state_callback_alive() {
+    let server = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let timeout = Duration::from_secs(5);
+    server.set_read_timeout(Some(timeout)).unwrap();
+    let mut options = c_ares::Options::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    options.set_server_state_callback(move |_, _, _| {
+        let _ = tx.send(());
+    });
+    let mut harness = TestChannel::with_options(options).unwrap();
+    harness.channel = harness.channel.try_clone().unwrap();
+    harness
+        .channel
+        .set_servers([server.local_addr().unwrap().to_string()])
+        .unwrap();
+    harness.channel.query_a("example.com.", |_| {});
+    let mut packet = [0; 2048];
+    let (len, peer) = server.recv_from(&mut packet).unwrap();
+    // Echo the question as an NXDOMAIN response.
+    packet[2] |= 0x80;
+    packet[3] = 0x83;
+    server.send_to(&packet[..len], peer).unwrap();
+    harness.process(timeout);
+    rx.try_recv().unwrap();
+}
+
+#[cfg(cares1_29)]
+#[test]
 #[ignore = "requires network"]
 fn server_state_callback_invoked() {
     use std::sync::atomic::AtomicUsize;
 
-    let mut harness = TestChannel::new();
+    let mut options = c_ares::Options::new();
 
     let callback_count = Arc::new(AtomicUsize::new(0));
     let callback_count_clone = callback_count.clone();
 
-    harness.channel.set_server_state_callback(
+    options.set_server_state_callback(
         move |server: &str, success: bool, flags: ServerStateFlags| {
             callback_count_clone.fetch_add(1, Ordering::SeqCst);
             // Verify callback receives valid data
@@ -107,6 +137,8 @@ fn server_state_callback_invoked() {
         },
     );
 
+    let mut harness = TestChannel::with_options(options).unwrap();
+    harness.channel.set_servers(["8.8.8.8"]).unwrap();
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 

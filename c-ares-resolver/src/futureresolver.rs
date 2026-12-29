@@ -10,9 +10,6 @@ use crate::host::HostResults;
 use crate::nameinfo::NameInfoResult;
 use crate::resolver::{Options, Resolver};
 
-#[cfg(cares1_29)]
-use c_ares::ServerStateFlags;
-
 /// The type of future returned by methods on the `FutureResolver`.
 #[must_use]
 pub struct CAresFuture<T> {
@@ -167,22 +164,6 @@ impl FutureResolver {
     {
         self.inner.set_sortlist(sortlist)?;
         Ok(self)
-    }
-
-    /// Set a callback function to be invoked whenever a query on the channel completes.
-    ///
-    /// `callback(server, success, flags)` will be called when a query completes.
-    ///
-    /// - `server` indicates the DNS server that was used for the query.
-    /// - `success` indicates whether the query succeeded or not.
-    /// - `flags` is a bitmask of flags describing various aspects of the query.
-    #[cfg(cares1_29)]
-    pub fn set_server_state_callback<F>(&self, callback: F) -> &Self
-    where
-        F: Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static,
-    {
-        self.inner.set_server_state_callback(callback);
-        self
     }
 
     /// Look up the A records associated with `name`.
@@ -609,14 +590,6 @@ mod tests {
         let resolver = FutureResolver::new().unwrap();
         let result = resolver.queue_wait_empty(Some(std::time::Duration::ZERO));
         assert!(result.is_ok() || result == Err(c_ares::Error::ENOTIMP));
-    }
-
-    #[test]
-    #[cfg(cares1_29)]
-    fn future_resolver_set_server_state_callback() {
-        let resolver = FutureResolver::new().unwrap();
-        let result = resolver.set_server_state_callback(|_server, _success, _flags| {});
-        assert!(std::ptr::eq(result, &raw const resolver));
     }
 
     #[test]

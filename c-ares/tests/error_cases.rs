@@ -249,7 +249,7 @@ fn query_srv_nonexistent() {
 
 #[test]
 fn get_host_by_name_null_byte() {
-    let mut channel = Channel::new().expect("Failed to create channel");
+    let channel = Channel::new().expect("Failed to create channel");
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
@@ -264,7 +264,7 @@ fn get_host_by_name_null_byte() {
 
 #[test]
 fn query_a_null_byte() {
-    let mut channel = Channel::new().expect("Failed to create channel");
+    let channel = Channel::new().expect("Failed to create channel");
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();

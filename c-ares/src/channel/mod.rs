@@ -8,6 +8,8 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+
 mod options;
 
 pub use options::Options;
@@ -84,21 +86,32 @@ type ServerStateCallback = dyn Fn(&str, bool, ServerStateFlags) + Send + Sync + 
 type PendingWriteCallback = dyn Fn() + Send + Sync + 'static;
 
 /// A channel for name service lookups.
+///
+/// # Thread safety
+///
+/// A channel can be shared across threads. It uses native c-ares locking
+/// when available and a recursive Rust mutex otherwise. We recommend
+/// c-ares 1.34.9 or later for fixes to concurrent channel duplication
+/// and callback re-entry.
+///
+/// # Callbacks
+///
+/// Callbacks may run before the initiating method returns or on another
+/// thread. Lookup callbacks can submit further lookups on the same channel.
+/// They may run with the channel lock held, so avoid blocking, especially
+/// on locks held by other threads while calling into the channel.
 pub struct Channel {
     inner: Option<OwnedChannel>,
+    fallback_lock: Option<ReentrantMutex<()>>,
 }
 
 struct OwnedChannel {
     raw: ptr::NonNull<c_ares_sys::ares_channel_t>,
 
-    // For ownership only.
+    // Keep the callback data alive until ares_destroy returns.
     socket_state_callback: Option<Arc<SocketStateCallback>>,
-
-    // For ownership only.
     #[cfg(cares1_29)]
     server_state_callback: Option<Arc<ServerStateCallback>>,
-
-    // For ownership only.
     #[cfg(cares1_34)]
     pending_write_callback: Option<Arc<PendingWriteCallback>>,
 
@@ -107,6 +120,10 @@ struct OwnedChannel {
 }
 
 impl Channel {
+    fn lock(&self) -> Option<ReentrantMutexGuard<'_, ()>> {
+        self.fallback_lock.as_ref().map(ReentrantMutex::lock)
+    }
+
     fn inner(&self) -> &OwnedChannel {
         self.inner.as_ref().unwrap()
     }
@@ -118,6 +135,9 @@ impl Channel {
     /// The returned pointer is only valid for the lifetime of this `Channel`.
     /// Callers must ensure that any use of the pointer is compatible with
     /// concurrent access (e.g. only call thread-safe c-ares functions).
+    /// Raw calls bypass the Rust fallback lock. Without native thread safety,
+    /// callers must ensure exclusive access, including with respect to calls
+    /// through this wrapper.
     pub fn as_raw(&self) -> c_ares_sys::ares_channel {
         self.inner().raw.as_ptr()
     }
@@ -145,6 +165,12 @@ impl Channel {
     /// let channel = c_ares::Channel::with_options(options).unwrap();
     /// ```
     pub fn with_options(mut options: Options) -> Result<Channel> {
+        #[cfg(cares1_34)]
+        if options.pending_write_callback.is_some()
+            && options.optmask & c_ares_sys::ARES_OPT_EVENT_THREAD != 0
+        {
+            return Err(Error::EFORMERR);
+        }
         let library = LibraryGuard::acquire()?;
 
         // We deferred setting up domains in the options - do it now.
@@ -181,14 +207,33 @@ impl Channel {
             return Err(Error::from(channel_rc));
         }
 
+        // These callbacks have separate C setters rather than ares_options fields.
+        #[cfg(cares1_29)]
+        let server_state_callback = options.server_state_callback.map(|(cb, handler)| {
+            let data = Arc::as_ptr(&handler).cast_mut().cast();
+            unsafe { c_ares_sys::ares_set_server_state_callback(ares_channel, cb, data) };
+            handler
+        });
+        #[cfg(cares1_34)]
+        let pending_write_callback = options.pending_write_callback.map(|(cb, handler)| {
+            let data = Arc::as_ptr(&handler).cast_mut().cast();
+            unsafe { c_ares_sys::ares_set_pending_write_cb(ares_channel, cb, data) };
+            handler
+        });
+
+        #[cfg(cares1_23)]
+        let fallback_lock = (!crate::thread_safety()).then(|| ReentrantMutex::new(()));
+        #[cfg(not(cares1_23))]
+        let fallback_lock = Some(ReentrantMutex::new(()));
         let channel = Channel {
+            fallback_lock,
             inner: Some(OwnedChannel {
                 raw: ptr::NonNull::new(ares_channel).expect("successful ares_init_options"),
                 socket_state_callback: options.socket_state_callback,
                 #[cfg(cares1_29)]
-                server_state_callback: None,
+                server_state_callback,
                 #[cfg(cares1_34)]
-                pending_write_callback: None,
+                pending_write_callback,
                 _library: library,
             }),
         };
@@ -197,23 +242,29 @@ impl Channel {
 
     /// Reinitialize a channel from system configuration.
     #[cfg(cares1_22)]
-    pub fn reinit(&mut self) -> Result<&mut Self> {
+    pub fn reinit(&self) -> Result<&Self> {
+        let _guard = self.lock();
         let rc = unsafe { c_ares_sys::ares_reinit(self.as_raw()) };
         status_to_result(rc)?;
         Ok(self)
     }
 
-    /// Duplicate a channel.
+    /// Duplicate a channel, sharing all callbacks registered through [`Options`].
+    ///
+    /// If a pending-write callback is registered, the event loop must service
+    /// pending writes on the duplicate as well as the original.
     pub fn try_clone(&self) -> Result<Channel> {
         let library = LibraryGuard::acquire()?;
 
         let mut ares_channel = ptr::null_mut();
+        let _guard = self.lock();
         let rc = unsafe { c_ares_sys::ares_dup(&raw mut ares_channel, self.as_raw()) };
         if rc != c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             return Err(Error::from(rc));
         }
 
-        let channel = Channel {
+        Ok(Channel {
+            fallback_lock: self.fallback_lock.as_ref().map(|_| ReentrantMutex::new(())),
             inner: Some(OwnedChannel {
                 raw: ptr::NonNull::new(ares_channel).expect("successful ares_dup"),
                 socket_state_callback: self.inner().socket_state_callback.clone(),
@@ -223,8 +274,7 @@ impl Channel {
                 pending_write_callback: self.inner().pending_write_callback.clone(),
                 _library: library,
             }),
-        };
-        Ok(channel)
+        })
     }
 
     /// Handle input, output, and timeout events associated with the specified file descriptors
@@ -233,9 +283,10 @@ impl Channel {
     /// Providing a value for `read_fd` indicates that the identified socket is readable; likewise
     /// providing a value for `write_fd` indicates that the identified socket is writable.  Use
     /// `None` for "no action".
-    pub fn process_fd(&mut self, read_fd: Option<Socket>, write_fd: Option<Socket>) {
+    pub fn process_fd(&self, read_fd: Option<Socket>, write_fd: Option<Socket>) {
         let rfd = read_fd.unwrap_or(c_ares_sys::ARES_SOCKET_BAD);
         let wfd = write_fd.unwrap_or(c_ares_sys::ARES_SOCKET_BAD);
+        let _guard = self.lock();
         unsafe { c_ares_sys::ares_process_fd(self.as_raw(), rfd, wfd) }
     }
 
@@ -243,7 +294,8 @@ impl Channel {
     /// file descriptor.  Recommended over calling `process_fd()` multiple times since it would
     /// trigger additional logic such as timeout processing on each call.
     #[cfg(cares1_34)]
-    pub fn process_fds(&mut self, events: &[FdEvents], flags: ProcessFlags) -> Result<()> {
+    pub fn process_fds(&self, events: &[FdEvents], flags: ProcessFlags) -> Result<()> {
+        let _guard = self.lock();
         let rc = unsafe {
             c_ares_sys::ares_process_fds(
                 self.as_raw(),
@@ -264,10 +316,10 @@ impl Channel {
     /// # Examples
     ///
     /// ```
-    /// let mut channel = c_ares::Channel::new().unwrap();
+    /// let channel = c_ares::Channel::new().unwrap();
     /// channel.set_servers(&["8.8.8.8", "8.8.4.4:53"]).unwrap();
     /// ```
-    pub fn set_servers<I, S>(&mut self, servers: I) -> Result<&mut Self>
+    pub fn set_servers<I, S>(&self, servers: I) -> Result<&Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -280,6 +332,7 @@ impl Channel {
             servers_csv.push_str(s.as_ref());
         }
         let c_servers = CString::new(servers_csv).map_err(|_| Error::EBADSTR)?;
+        let _guard = self.lock();
         let ares_rc =
             unsafe { c_ares_sys::ares_set_servers_ports_csv(self.as_raw(), c_servers.as_ptr()) };
         if ares_rc == c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
@@ -300,6 +353,7 @@ impl Channel {
     /// not report the cause.
     #[cfg(cares1_24)]
     pub fn servers(&self) -> Result<Vec<String>> {
+        let _guard = self.lock();
         let csv = unsafe { c_ares_sys::ares_get_servers_csv(self.as_raw()) };
         Self::parse_servers_csv(csv)
     }
@@ -322,14 +376,16 @@ impl Channel {
     }
 
     /// Set the local IPv4 address from which to make queries.
-    pub fn set_local_ipv4(&mut self, ipv4: Ipv4Addr) -> &mut Self {
+    pub fn set_local_ipv4(&self, ipv4: Ipv4Addr) -> &Self {
+        let _guard = self.lock();
         unsafe { c_ares_sys::ares_set_local_ip4(self.as_raw(), u32::from(ipv4)) }
         self
     }
 
     /// Set the local IPv6 address from which to make queries.
-    pub fn set_local_ipv6(&mut self, ipv6: Ipv6Addr) -> &mut Self {
+    pub fn set_local_ipv6(&self, ipv6: Ipv6Addr) -> &Self {
         let in6_addr = ipv6_as_in6_addr(&ipv6);
+        let _guard = self.lock();
         unsafe {
             c_ares_sys::ares_set_local_ip6(self.as_raw(), ptr::from_ref(&in6_addr).cast());
         }
@@ -337,8 +393,9 @@ impl Channel {
     }
 
     /// Set the local device from which to make queries.
-    pub fn set_local_device(&mut self, device: &str) -> Result<&mut Self> {
+    pub fn set_local_device(&self, device: &str) -> Result<&Self> {
         let c_dev = CString::new(device).map_err(|_| Error::EBADSTR)?;
+        let _guard = self.lock();
         unsafe { c_ares_sys::ares_set_local_dev(self.as_raw(), c_dev.as_ptr()) }
         Ok(self)
     }
@@ -349,7 +406,7 @@ impl Channel {
     /// Each element of the sortlist holds an IP-address/netmask pair. The netmask is optional but
     /// follows the address after a slash if present. For example: "130.155.160.0/255.255.240.0",
     /// or "130.155.0.0".
-    pub fn set_sortlist<I, S>(&mut self, sortlist: I) -> Result<&mut Self>
+    pub fn set_sortlist<I, S>(&self, sortlist: I) -> Result<&Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -362,6 +419,7 @@ impl Channel {
             sortlist_str.push_str(s.as_ref());
         }
         let c_sortlist = CString::new(sortlist_str).map_err(|_| Error::EBADSTR)?;
+        let _guard = self.lock();
         let ares_rc = unsafe { c_ares_sys::ares_set_sortlist(self.as_raw(), c_sortlist.as_ptr()) };
         if ares_rc == c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             Ok(self)
@@ -370,55 +428,10 @@ impl Channel {
         }
     }
 
-    /// Set a callback function to be invoked whenever a query on the channel completes.
-    ///
-    /// `callback(server, success, flags)` will be called when a query completes.
-    ///
-    /// - `server` indicates the DNS server that was used for the query.
-    /// - `success` indicates whether the query succeeded or not.
-    /// - `flags` is a bitmask of flags describing various aspects of the query.
-    #[cfg(cares1_29)]
-    pub fn set_server_state_callback<F>(&mut self, callback: F) -> &mut Self
-    where
-        F: Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static,
-    {
-        let boxed_callback = Arc::new(callback);
-        let data = Arc::as_ptr(&boxed_callback).cast_mut().cast();
-        unsafe {
-            c_ares_sys::ares_set_server_state_callback(
-                self.as_raw(),
-                Some(server_state_callback::<F>),
-                data,
-            );
-        }
-        self.inner.as_mut().unwrap().server_state_callback = Some(boxed_callback);
-        self
-    }
-
-    /// Set a callback function to be invoked when there is potential pending data
-    /// which needs to be written.
-    #[cfg(cares1_34)]
-    pub fn set_pending_write_callback<F>(&mut self, callback: F) -> &mut Self
-    where
-        F: Fn() + Send + Sync + 'static,
-    {
-        let boxed_callback = Arc::new(callback);
-        let data = Arc::as_ptr(&boxed_callback).cast_mut().cast();
-        unsafe {
-            c_ares_sys::ares_set_pending_write_cb(
-                self.as_raw(),
-                Some(pending_write_callback::<F>),
-                data,
-            );
-        }
-        self.inner.as_mut().unwrap().pending_write_callback = Some(boxed_callback);
-        self
-    }
-
     /// Initiate a single-question DNS query for the A records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_a<F>(&mut self, name: &str, handler: F)
+    pub fn query_a<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<AResults>) + Send + 'static,
     {
@@ -428,7 +441,7 @@ impl Channel {
     /// Initiate a series of single-question DNS queries for the A records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_a<F>(&mut self, name: &str, handler: F)
+    pub fn search_a<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<AResults>) + Send + 'static,
     {
@@ -438,7 +451,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the AAAA records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_aaaa<F>(&mut self, name: &str, handler: F)
+    pub fn query_aaaa<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<AAAAResults>) + Send + 'static,
     {
@@ -449,7 +462,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_aaaa<F>(&mut self, name: &str, handler: F)
+    pub fn search_aaaa<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<AAAAResults>) + Send + 'static,
     {
@@ -459,7 +472,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the CAA records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_caa<F>(&mut self, name: &str, handler: F)
+    pub fn query_caa<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<CAAResults>) + Send + 'static,
     {
@@ -470,7 +483,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_caa<F>(&mut self, name: &str, handler: F)
+    pub fn search_caa<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<CAAResults>) + Send + 'static,
     {
@@ -480,7 +493,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the CNAME records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_cname<F>(&mut self, name: &str, handler: F)
+    pub fn query_cname<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<CNameResults>) + Send + 'static,
     {
@@ -491,7 +504,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_cname<F>(&mut self, name: &str, handler: F)
+    pub fn search_cname<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<CNameResults>) + Send + 'static,
     {
@@ -501,7 +514,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the MX records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_mx<F>(&mut self, name: &str, handler: F)
+    pub fn query_mx<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<MXResults>) + Send + 'static,
     {
@@ -511,7 +524,7 @@ impl Channel {
     /// Initiate a series of single-question DNS queries for the MX records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_mx<F>(&mut self, name: &str, handler: F)
+    pub fn search_mx<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<MXResults>) + Send + 'static,
     {
@@ -521,7 +534,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the NAPTR records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_naptr<F>(&mut self, name: &str, handler: F)
+    pub fn query_naptr<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<NAPTRResults>) + Send + 'static,
     {
@@ -532,7 +545,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_naptr<F>(&mut self, name: &str, handler: F)
+    pub fn search_naptr<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<NAPTRResults>) + Send + 'static,
     {
@@ -542,7 +555,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the NS records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_ns<F>(&mut self, name: &str, handler: F)
+    pub fn query_ns<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<NSResults>) + Send + 'static,
     {
@@ -552,7 +565,7 @@ impl Channel {
     /// Initiate a series of single-question DNS queries for the NS records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_ns<F>(&mut self, name: &str, handler: F)
+    pub fn search_ns<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<NSResults>) + Send + 'static,
     {
@@ -562,7 +575,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the PTR records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_ptr<F>(&mut self, name: &str, handler: F)
+    pub fn query_ptr<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<PTRResults>) + Send + 'static,
     {
@@ -573,7 +586,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_ptr<F>(&mut self, name: &str, handler: F)
+    pub fn search_ptr<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<PTRResults>) + Send + 'static,
     {
@@ -583,7 +596,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the SOA records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_soa<F>(&mut self, name: &str, handler: F)
+    pub fn query_soa<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<SOAResult>) + Send + 'static,
     {
@@ -594,7 +607,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_soa<F>(&mut self, name: &str, handler: F)
+    pub fn search_soa<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<SOAResult>) + Send + 'static,
     {
@@ -604,7 +617,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the SRV records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_srv<F>(&mut self, name: &str, handler: F)
+    pub fn query_srv<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<SRVResults>) + Send + 'static,
     {
@@ -615,7 +628,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_srv<F>(&mut self, name: &str, handler: F)
+    pub fn search_srv<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<SRVResults>) + Send + 'static,
     {
@@ -625,7 +638,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the TXT records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_txt<F>(&mut self, name: &str, handler: F)
+    pub fn query_txt<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<TXTResults>) + Send + 'static,
     {
@@ -636,7 +649,7 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_txt<F>(&mut self, name: &str, handler: F)
+    pub fn search_txt<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<TXTResults>) + Send + 'static,
     {
@@ -646,7 +659,7 @@ impl Channel {
     /// Initiate a single-question DNS query for the URI records associated with `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn query_uri<F>(&mut self, name: &str, handler: F)
+    pub fn query_uri<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<URIResults>) + Send + 'static,
     {
@@ -657,20 +670,20 @@ impl Channel {
     /// `name`.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn search_uri<F>(&mut self, name: &str, handler: F)
+    pub fn search_uri<F>(&self, name: &str, handler: F)
     where
         F: FnOnce(Result<URIResults>) + Send + 'static,
     {
         self.do_search(name, handler);
     }
 
-    fn do_query<R, F>(&mut self, name: &str, handler: F)
+    fn do_query<R, F>(&self, name: &str, handler: F)
     where
         R: QueryRecord,
         F: FnOnce(Result<R>) + Send + 'static,
     {
         ares_query!(
-            self.as_raw(),
+            self,
             name,
             DnsClass::IN,
             R::QUERY_TYPE,
@@ -679,13 +692,13 @@ impl Channel {
         );
     }
 
-    fn do_search<R, F>(&mut self, name: &str, handler: F)
+    fn do_search<R, F>(&self, name: &str, handler: F)
     where
         R: QueryRecord,
         F: FnOnce(Result<R>) + Send + 'static,
     {
         ares_search!(
-            self.as_raw(),
+            self,
             name,
             DnsClass::IN,
             R::QUERY_TYPE,
@@ -700,7 +713,7 @@ impl Channel {
     // `in_addr` and `in6_addr` mirror the C struct names; the apparent
     // similarity is deliberate.
     #[allow(clippy::similar_names)]
-    pub fn get_host_by_address<F>(&mut self, address: &IpAddr, handler: F)
+    pub fn get_host_by_address<F>(&self, address: &IpAddr, handler: F)
     where
         F: FnOnce(Result<&HostResults>) + Send + 'static,
     {
@@ -720,6 +733,7 @@ impl Channel {
             IpAddr::V4(_) => (AddressFamily::INET, mem::size_of::<c_types::in_addr>()),
             IpAddr::V6(_) => (AddressFamily::INET6, mem::size_of::<c_types::in6_addr>()),
         };
+        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_gethostbyaddr(
@@ -736,7 +750,7 @@ impl Channel {
     /// Perform a host query by name.
     ///
     /// On completion, `handler` is called with the result.
-    pub fn get_host_by_name<F>(&mut self, name: &str, family: AddressFamily, handler: F)
+    pub fn get_host_by_name<F>(&self, name: &str, family: AddressFamily, handler: F)
     where
         F: FnOnce(Result<&HostResults>) + Send + 'static,
     {
@@ -744,6 +758,7 @@ impl Channel {
             handler(Err(Error::EBADNAME));
             return;
         };
+        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_gethostbyname(
@@ -761,7 +776,7 @@ impl Channel {
     /// The valid values for `flags` are documented [here](ni_flags/index.html).
     ///
     /// On completion, `handler` is called with the result.
-    pub fn get_name_info<F>(&mut self, address: &SocketAddr, flags: NIFlags, handler: F)
+    pub fn get_name_info<F>(&self, address: &SocketAddr, flags: NIFlags, handler: F)
     where
         F: FnOnce(Result<NameInfoResult>) + Send + 'static,
     {
@@ -781,6 +796,7 @@ impl Channel {
             SocketAddr::V4(_) => mem::size_of::<c_types::sockaddr_in>(),
             SocketAddr::V6(_) => mem::size_of::<c_types::sockaddr_in6>(),
         };
+        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_getnameinfo(
@@ -801,7 +817,7 @@ impl Channel {
     ///
     /// On completion, `handler` is called with the result.
     pub fn get_addrinfo<F>(
-        &mut self,
+        &self,
         name: &str,
         service: Option<&str>,
         hints: &AddrInfoHints,
@@ -818,6 +834,7 @@ impl Channel {
             return;
         };
         let c_hints: c_ares_sys::ares_addrinfo_hints = hints.into();
+        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
         unsafe {
             c_ares_sys::ares_getaddrinfo(
@@ -839,12 +856,12 @@ impl Channel {
     /// This method is provided so that users can query DNS types for which `c-ares` does not
     /// provide a parser.  This is expected to be a last resort; if a suitable `query_xxx()` is
     /// available, that should be preferred.
-    pub fn query<F>(&mut self, name: &str, dns_class: u16, query_type: u16, handler: F)
+    pub fn query<F>(&self, name: &str, dns_class: u16, query_type: u16, handler: F)
     where
         F: FnOnce(Result<&[u8]>) + Send + 'static,
     {
         ares_query!(
-            self.as_raw(),
+            self,
             name,
             c_int::from(dns_class),
             c_int::from(query_type),
@@ -861,12 +878,12 @@ impl Channel {
     /// This method is provided so that users can search DNS types for which `c-ares` does not
     /// provide a parser.  This is expected to be a last resort; if a suitable `search_xxx()` is
     /// available, that should be preferred.
-    pub fn search<F>(&mut self, name: &str, dns_class: u16, query_type: u16, handler: F)
+    pub fn search<F>(&self, name: &str, dns_class: u16, query_type: u16, handler: F)
     where
         F: FnOnce(Result<&[u8]>) + Send + 'static,
     {
         ares_search!(
-            self.as_raw(),
+            self,
             name,
             c_int::from(dns_class),
             c_int::from(query_type),
@@ -887,7 +904,7 @@ impl Channel {
     /// ```no_run
     /// use c_ares::*;
     ///
-    /// let mut channel = Channel::new().unwrap();
+    /// let channel = Channel::new().unwrap();
     /// let mut query = DnsRecord::new(0, DnsFlags::RD, DnsOpcode::Query, DnsRcode::NoError).unwrap();
     /// query.query_add("example.com", DnsRecordType::A, DnsCls::IN).unwrap();
     /// channel.send_dnsrec(&query, move |result| {
@@ -901,11 +918,12 @@ impl Channel {
     /// // ... drive the event loop ...
     /// ```
     #[cfg(cares1_28)]
-    pub fn send_dnsrec<F>(&mut self, dnsrec: &DnsRecord, handler: F) -> Result<u16>
+    pub fn send_dnsrec<F>(&self, dnsrec: &DnsRecord, handler: F) -> Result<u16>
     where
         F: FnOnce(Result<&DnsRecord>) + Send + 'static,
     {
         let mut qid: u16 = 0;
+        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
         let status = unsafe {
             c_ares_sys::ares_send_dnsrec(
@@ -935,7 +953,7 @@ impl Channel {
     /// options.set_socket_state_callback(|socket, readable, writable| {
     ///     // Update the event loop's socket registrations.
     /// });
-    /// let mut channel = Channel::with_options(options).unwrap();
+    /// let channel = Channel::with_options(options).unwrap();
     /// channel.query_dnsrec(
     ///     "example.com",
     ///     DnsCls::IN,
@@ -953,7 +971,7 @@ impl Channel {
     /// ```
     #[cfg(cares1_28)]
     pub fn query_dnsrec<F>(
-        &mut self,
+        &self,
         name: &str,
         dns_class: DnsCls,
         query_type: DnsRecordType,
@@ -964,6 +982,7 @@ impl Channel {
     {
         let c_name = CString::new(name).map_err(|_| Error::EBADNAME)?;
         let mut qid: u16 = 0;
+        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
         let status = unsafe {
             c_ares_sys::ares_query_dnsrec(
@@ -989,7 +1008,7 @@ impl Channel {
     /// ```no_run
     /// use c_ares::*;
     ///
-    /// let mut channel = Channel::new().unwrap();
+    /// let channel = Channel::new().unwrap();
     /// let mut query = DnsRecord::new(0, DnsFlags::RD, DnsOpcode::Query, DnsRcode::NoError).unwrap();
     /// query.query_add("example.com", DnsRecordType::A, DnsCls::IN).unwrap();
     /// channel.search_dnsrec(&query, move |result| {
@@ -1003,10 +1022,11 @@ impl Channel {
     /// // ... drive the event loop ...
     /// ```
     #[cfg(cares1_28)]
-    pub fn search_dnsrec<F>(&mut self, dnsrec: &DnsRecord, handler: F) -> Result<()>
+    pub fn search_dnsrec<F>(&self, dnsrec: &DnsRecord, handler: F) -> Result<()>
     where
         F: FnOnce(Result<&DnsRecord>) + Send + 'static,
     {
+        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
         let status = unsafe {
             c_ares_sys::ares_search_dnsrec(
@@ -1024,13 +1044,15 @@ impl Channel {
     ///
     /// Callbacks will be invoked for each pending query, passing a result
     /// `Err(Error::ECANCELLED)`.
-    pub fn cancel(&mut self) {
+    pub fn cancel(&self) {
+        let _guard = self.lock();
         unsafe { c_ares_sys::ares_cancel(self.as_raw()) }
     }
 
     /// Kick c-ares to process a pending write.
     #[cfg(cares1_34)]
-    pub fn process_pending_write(&mut self) {
+    pub fn process_pending_write(&self) {
+        let _guard = self.lock();
         unsafe { c_ares_sys::ares_process_pending_write(self.as_raw()) }
     }
 
@@ -1058,6 +1080,7 @@ impl Channel {
             tv_sec: 0,
             tv_usec: 0,
         };
+        let _guard = self.lock();
         let result = unsafe { c_ares_sys::ares_timeout(self.as_raw(), maxtv_ptr, &raw mut tv) };
         unsafe { result.as_ref() }
             .map(|tv| Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32) * 1000))
@@ -1067,12 +1090,16 @@ impl Channel {
     /// the specified timeout has expired.
     ///
     /// Pass `None` to wait indefinitely.
+    ///
+    /// Do not call this from a callback on the same channel. Waiting for
+    /// the queue to drain can deadlock if progress requires the callback to return.
     #[cfg(cares1_27)]
     pub fn queue_wait_empty(&self, timeout: Option<Duration>) -> Result<()> {
         let timeout_ms = match timeout {
             None => -1,
             Some(d) => d.as_millis().try_into().unwrap_or(c_int::MAX),
         };
+        let _guard = self.lock();
         let rc = unsafe { c_ares_sys::ares_queue_wait_empty(self.as_raw(), timeout_ms) };
         status_to_result(rc)
     }
@@ -1084,6 +1111,7 @@ impl Channel {
     /// reflected in this number.
     #[cfg(cares1_27)]
     pub fn queue_active_queries(&self) -> usize {
+        let _guard = self.lock();
         unsafe { c_ares_sys::ares_queue_active_queries(self.as_raw()) }
     }
 }
@@ -1140,10 +1168,9 @@ unsafe extern "C" fn server_state_callback<F>(
 ) where
     F: Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static,
 {
-    let handler = data.cast::<F>();
-    let handler = unsafe { &*handler };
-    let server = unsafe { c_string_as_str_unchecked(server_string) };
+    let handler = unsafe { &*data.cast::<F>() };
     callback::invoke(|| {
+        let server = unsafe { c_string_as_str_unchecked(server_string) };
         handler(
             server,
             success != c_ares_sys::ares_bool_t::ARES_FALSE,
@@ -1234,41 +1261,41 @@ mod tests {
 
     #[test]
     fn channel_set_servers_empty() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.set_servers(Vec::<&str>::new());
         assert!(result.is_ok());
     }
 
     #[test]
     fn channel_set_servers_ipv4() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.set_servers(["8.8.8.8", "8.8.4.4"]);
         assert!(result.is_ok());
     }
 
     #[test]
     fn channel_set_servers_ipv6() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.set_servers(["[2001:4860:4860::8888]"]);
         assert!(result.is_ok());
     }
 
     #[test]
     fn channel_set_servers_with_port() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.set_servers(["8.8.8.8:53", "[2001:4860:4860::8888]:53"]);
         assert!(result.is_ok());
     }
 
     #[test]
     fn channel_cancel() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.cancel();
     }
 
     #[test]
     fn channel_process_fd_none() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.process_fd(None, None);
     }
 
@@ -1281,25 +1308,25 @@ mod tests {
 
     #[test]
     fn channel_set_local_ipv4() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.set_local_ipv4(Ipv4Addr::UNSPECIFIED);
     }
 
     #[test]
     fn channel_set_local_ipv6() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.set_local_ipv6(Ipv6Addr::UNSPECIFIED);
     }
 
     #[test]
     fn channel_set_local_device() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.set_local_device("lo").unwrap();
     }
 
     #[test]
     fn channel_set_sortlist() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.set_sortlist(["130.155.160.0/255.255.240.0", "130.155.0.0"]);
         assert!(result.is_ok());
     }
@@ -1316,7 +1343,7 @@ mod tests {
     #[cfg(cares1_24)]
     #[test]
     fn channel_servers_round_trip() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.set_servers(["8.8.8.8:53"]).unwrap();
         let servers = channel.servers().unwrap();
         assert!(servers.iter().any(|s| s.contains("8.8.8.8")));
@@ -1324,14 +1351,14 @@ mod tests {
 
     #[test]
     fn channel_set_servers_owned_strings() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let servers: Vec<String> = vec!["8.8.8.8".into(), "8.8.4.4".into()];
         channel.set_servers(servers).unwrap();
     }
 
     #[test]
     fn channel_set_sortlist_owned_strings() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let sortlist: Vec<String> = vec!["130.155.0.0".into()];
         channel.set_sortlist(sortlist).unwrap();
     }
@@ -1339,7 +1366,7 @@ mod tests {
     #[cfg(cares1_22)]
     #[test]
     fn channel_reinit() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.reinit();
         assert!(result.is_ok());
     }
@@ -1347,7 +1374,7 @@ mod tests {
     #[cfg(cares1_24)]
     #[test]
     fn channel_servers() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.set_servers(["8.8.8.8"]).unwrap();
         let servers = channel.servers().unwrap();
         assert!(!servers.is_empty());
@@ -1356,7 +1383,7 @@ mod tests {
     #[cfg(cares1_24)]
     #[test]
     fn channel_servers_empty() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.set_servers(Vec::<&str>::new()).unwrap();
         let servers = channel.servers().unwrap();
         assert!(servers.is_empty());
@@ -1366,7 +1393,7 @@ mod tests {
     #[test]
     fn channel_process_fds_empty() {
         use crate::ProcessFlags;
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.process_fds(&[], ProcessFlags::empty());
         assert!(result.is_ok());
     }
@@ -1374,14 +1401,14 @@ mod tests {
     #[cfg(cares1_34)]
     #[test]
     fn channel_process_pending_write() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         channel.process_pending_write();
     }
 
     #[cfg(cares1_28)]
     #[test]
     fn query_dnsrec_rejects_nul_in_name_with_ebadname() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         let result = channel.query_dnsrec("ex\0ample.com", DnsCls::IN, DnsRecordType::A, |_| {});
         assert_eq!(result, Err(Error::EBADNAME));
     }
@@ -1400,7 +1427,7 @@ mod tests {
 
     #[test]
     fn set_servers_invalid() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         // Invalid server format
         let result = channel.set_servers(["not-a-valid-ip"]);
         assert!(result.is_err());
@@ -1408,32 +1435,30 @@ mod tests {
 
     #[test]
     fn set_sortlist_invalid() {
-        let mut channel = Channel::new().unwrap();
+        let channel = Channel::new().unwrap();
         // Invalid sortlist format
         let result = channel.set_sortlist(["not-a-valid-address"]);
         // Should fail
         assert!(result.is_err());
     }
 
-    #[cfg(cares1_29)]
-    #[test]
-    fn channel_set_server_state_callback() {
-        use crate::ServerStateFlags;
-        let mut channel = Channel::new().unwrap();
-        channel.set_server_state_callback(
-            |_server: &str, _success: bool, _flags: ServerStateFlags| {
-                // Callback for server state changes
-            },
-        );
-    }
-
     #[cfg(cares1_34)]
     #[test]
-    fn channel_set_pending_write_callback() {
-        let mut channel = Channel::new().unwrap();
-        channel.set_pending_write_callback(|| {
-            // Callback for pending writes
-        });
+    fn duplicate_keeps_pending_write_callback_alive() {
+        let mut options = Options::new();
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let callback = move || {
+            let _ = &token;
+        };
+        // Safety: the callback only keeps the token alive.
+        unsafe { options.set_pending_write_callback(callback) };
+        let channel = Channel::with_options(options).unwrap();
+        let duplicate = channel.try_clone().unwrap();
+        drop(channel);
+        assert!(weak.upgrade().is_some());
+        drop(duplicate);
+        assert!(weak.upgrade().is_none());
     }
 
     #[cfg(cares1_27)]

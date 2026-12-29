@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Flags;
+#[cfg(cares1_29)]
+use crate::ServerStateFlags;
 use crate::error::{Error, Result};
 #[cfg(cares1_26)]
 use crate::types::EventSys;
@@ -71,6 +73,16 @@ pub struct Options {
     #[cfg(cares1_19)]
     pub(super) hosts_path: Option<CString>,
     pub(super) socket_state_callback: Option<Arc<SocketStateCallback>>,
+    #[cfg(cares1_29)]
+    pub(super) server_state_callback: Option<(
+        c_ares_sys::ares_server_state_callback,
+        Arc<super::ServerStateCallback>,
+    )>,
+    #[cfg(cares1_34)]
+    pub(super) pending_write_callback: Option<(
+        c_ares_sys::ares_pending_write_cb,
+        Arc<super::PendingWriteCallback>,
+    )>,
 }
 
 impl fmt::Debug for Options {
@@ -90,6 +102,10 @@ impl Default for Options {
             #[cfg(cares1_19)]
             hosts_path: None,
             socket_state_callback: None,
+            #[cfg(cares1_29)]
+            server_state_callback: None,
+            #[cfg(cares1_34)]
+            pending_write_callback: None,
         }
     }
 }
@@ -202,6 +218,42 @@ impl Options {
         self.ares_options.sock_state_cb_data = Arc::as_ptr(&boxed_callback).cast_mut().cast();
         self.socket_state_callback = Some(boxed_callback);
         self.optmask |= c_ares_sys::ARES_OPT_SOCK_STATE_CB;
+        self
+    }
+
+    /// Set a callback to report DNS server successes and failures.
+    ///
+    /// `callback(server, success, flags)` receives the server address, whether
+    /// the query succeeded, and flags describing the transport used.
+    #[cfg(cares1_29)]
+    pub fn set_server_state_callback<F>(&mut self, callback: F) -> &mut Self
+    where
+        F: Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static,
+    {
+        self.server_state_callback =
+            Some((Some(super::server_state_callback::<F>), Arc::new(callback)));
+        self
+    }
+
+    /// Set a callback to wake the event loop when TCP data needs writing.
+    ///
+    /// The event loop must call [`Channel::process_pending_write`](crate::Channel::process_pending_write)
+    /// on the notifying channel after each notification. Duplicates share this
+    /// callback, which does not identify the channel that invoked it.
+    /// This option is incompatible with the built-in event thread.
+    ///
+    /// # Safety
+    ///
+    /// The callback must not directly or indirectly call c-ares on the channel
+    /// that invoked it, including calling `process_pending_write` itself.
+    /// This applies equally when a duplicate invokes the callback.
+    #[cfg(cares1_34)]
+    pub unsafe fn set_pending_write_callback<F>(&mut self, callback: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.pending_write_callback =
+            Some((Some(super::pending_write_callback::<F>), Arc::new(callback)));
         self
     }
 
@@ -564,6 +616,15 @@ mod tests {
     fn options_set_event_thread() {
         let mut options = Options::new();
         options.set_event_thread(EventSys::Default);
+    }
+
+    #[cfg(cares1_34)]
+    #[test]
+    fn pending_write_conflicts_with_event_thread() {
+        let mut options = Options::new();
+        options.set_event_thread(EventSys::Default);
+        unsafe { options.set_pending_write_callback(|| {}) };
+        assert_eq!(Channel::with_options(options).unwrap_err(), Error::EFORMERR);
     }
 
     #[cfg(cares1_26)]

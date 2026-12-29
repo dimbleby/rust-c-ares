@@ -238,8 +238,7 @@ pub fn version() -> (&'static str, u32) {
 
 /// Whether the underlying `c-ares` library was built with thread safety enabled or not.
 ///
-/// This is unlikely to be of interest to users of this crate.  Our API assumes that c-ares was not
-/// built with thread safety, and uses Rust's safety features to prevent errors.
+/// Channels use native locking when available and a recursive Rust mutex otherwise.
 #[cfg(cares1_23)]
 pub fn thread_safety() -> bool {
     let safety = unsafe { c_ares_sys::ares_threadsafety() };

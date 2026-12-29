@@ -397,16 +397,17 @@ fn query_uri() {
 #[cfg(cares1_29)]
 #[ignore = "requires network"]
 fn query_with_server_state_callback() {
-    let resolver = Resolver::with_options(test_options()).unwrap();
+    let mut options = test_options();
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair_clone = Arc::clone(&pair);
 
-    resolver.set_server_state_callback(move |_server, _success, _flags| {
+    options.set_server_state_callback(move |_server, _success, _flags| {
         let (lock, cvar) = pair_clone.as_ref();
         *lock.lock().unwrap() = true;
         cvar.notify_one();
     });
 
+    let resolver = Resolver::with_options(options).unwrap();
     resolver.query_a("google.com", |_result| {});
 
     assert!(

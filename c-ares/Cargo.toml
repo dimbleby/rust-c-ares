@@ -27,7 +27,7 @@ bitflags = "2.0"
 c-ares-sys = { version = "13.0.0", path = "../c-ares-sys", default-features = false }
 c-types.workspace = true
 itertools = "0.16.0"
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 [features]
 default = ["maybe-vendored"]

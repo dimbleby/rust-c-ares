@@ -23,7 +23,7 @@ impl TestChannel {
             .set_timeout(Duration::from_secs(2))
             .set_tries(2);
 
-        let mut harness = Self::with_options(options).expect("Failed to create channel");
+        let harness = Self::with_options(options).expect("Failed to create channel");
         harness
             .channel
             .set_servers(["8.8.8.8"])

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Channel queries, event processing and configuration now take `&self`.
+  Configuration setters now return shared rather than mutable references.
+- Move `set_server_state_callback` and `set_pending_write_callback` from
+  `Channel` to `Options`. Configure callbacks before creating the channel.
+  `set_pending_write_callback` is unsafe: the callback must not re-enter the
+  invoking channel, including any duplicate. It cannot be combined with the
+  event thread.
 - Remove `Channel::sockets()`, `Sockets`, and `SocketsIter`: the underlying
   c-ares function silently omits sockets beyond its limit of 16.
   Use `Options::set_socket_state_callback()` with `Channel::process_fd()` or

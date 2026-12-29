@@ -52,7 +52,7 @@ pub struct EventLoop {
 }
 
 impl EventLoop {
-    // Create a new event loop, setting up the socket state callback on `options`.
+    // Create a new event loop and register its callbacks on `options`.
     //
     // The caller should create the `c_ares::Channel` with these options, then pass the resulting
     // channel to `run()`.
@@ -101,36 +101,32 @@ impl EventLoop {
             options.set_socket_state_callback(sock_callback);
         }
 
-        let event_loop = Self {
-            poller,
-            interests,
-            quit: Arc::new(AtomicBool::new(false)),
-            #[cfg(cares1_34)]
-            pending_write: Arc::new(AtomicBool::new(false)),
-        };
-        Ok(event_loop)
-    }
-
-    // Run the event loop with the given channel.
-    pub fn run(self, ares_channel: Arc<Mutex<c_ares::Channel>>) -> EventLoopStopper {
-        // Set up the pending-write optimization.
+        #[cfg(cares1_34)]
+        let pending_write = Arc::new(AtomicBool::new(false));
         #[cfg(cares1_34)]
         {
-            let pending_write = Arc::clone(&self.pending_write);
-            let poller = Arc::clone(&self.poller);
-            let pending_write_callback = move || {
+            let pending_write = Arc::clone(&pending_write);
+            let poller = Arc::clone(&poller);
+            let callback = move || {
                 pending_write.store(true, Ordering::Release);
                 poller
                     .notify()
                     .expect("Failed to notify poller of pending write");
             };
-            ares_channel
-                .lock()
-                .unwrap()
-                .set_pending_write_callback(pending_write_callback);
+            // Safety: the callback only wakes the poller and never calls c-ares.
+            unsafe { options.set_pending_write_callback(callback) };
         }
 
-        // Create a stopper.
+        Ok(Self {
+            poller,
+            interests,
+            quit: Arc::new(AtomicBool::new(false)),
+            #[cfg(cares1_34)]
+            pending_write,
+        })
+    }
+
+    pub fn run(self, ares_channel: Arc<c_ares::Channel>) -> EventLoopStopper {
         let stopper = EventLoopStopper::new(Arc::clone(&self.poller), Arc::clone(&self.quit));
 
         thread::spawn(|| self.event_loop_thread(ares_channel));
@@ -143,13 +139,13 @@ impl EventLoop {
     // dedicated `thread::spawn` closure and runs for the thread's full
     // lifetime.
     #[allow(clippy::needless_pass_by_value)]
-    fn event_loop_thread(self, ares_channel: Arc<Mutex<c_ares::Channel>>) {
+    fn event_loop_thread(self, ares_channel: Arc<c_ares::Channel>) {
         const MAX_POLL: Duration = Duration::from_millis(500);
         let mut events = polling::Events::new();
 
         loop {
             // Ask c-ares how long until the next timeout fires.
-            let timeout = ares_channel.lock().unwrap().timeout(Some(MAX_POLL));
+            let timeout = ares_channel.timeout(Some(MAX_POLL));
 
             // Wait for something to happen.
             events.clear();
@@ -171,7 +167,7 @@ impl EventLoop {
             // Process any pending write.
             #[cfg(cares1_34)]
             if self.pending_write.swap(false, Ordering::AcqRel) {
-                ares_channel.lock().unwrap().process_pending_write();
+                ares_channel.process_pending_write();
             }
 
             // Process any events.
@@ -199,7 +195,7 @@ impl EventLoop {
 }
 
 #[cfg(cares1_34)]
-fn handle_events(ares_channel: &Mutex<c_ares::Channel>, events: &polling::Events) {
+fn handle_events(ares_channel: &c_ares::Channel, events: &polling::Events) {
     let mut fd_events: Vec<FdEvents> = Vec::with_capacity(events.capacity().into());
     let fd_events_iter = events.iter().map(|event| {
         let socket = c_ares::Socket::try_from(event.key).unwrap();
@@ -214,14 +210,11 @@ fn handle_events(ares_channel: &Mutex<c_ares::Channel>, events: &polling::Events
     });
     fd_events.extend(fd_events_iter);
 
-    let _ = ares_channel
-        .lock()
-        .unwrap()
-        .process_fds(&fd_events, ProcessFlags::empty());
+    let _ = ares_channel.process_fds(&fd_events, ProcessFlags::empty());
 }
 
 #[cfg(not(cares1_34))]
-fn handle_events(ares_channel: &Mutex<c_ares::Channel>, events: &polling::Events) {
+fn handle_events(ares_channel: &c_ares::Channel, events: &polling::Events) {
     let mut acted = false;
     for event in events.iter() {
         let socket = c_ares::Socket::try_from(event.key).unwrap();
@@ -229,13 +222,13 @@ fn handle_events(ares_channel: &Mutex<c_ares::Channel>, events: &polling::Events
         let rfd = event.readable.then_some(socket);
         let wfd = event.writable.then_some(socket);
 
-        ares_channel.lock().unwrap().process_fd(rfd, wfd);
+        ares_channel.process_fd(rfd, wfd);
         acted = true;
     }
 
     if !acted {
         // No events.  Have c-ares process any timeouts.
-        ares_channel.lock().unwrap().process_fd(None, None);
+        ares_channel.process_fd(None, None);
     }
 }
 

@@ -1,6 +1,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(cares1_23, test))]
 use std::time::Duration;
 
 use crate::error::Error;
@@ -195,14 +196,30 @@ impl Options {
             .set_server_failover_options(server_failover_options);
         self
     }
+
+    /// Set a callback to report DNS server successes and failures.
+    ///
+    /// `callback(server, success, flags)` receives the server address, whether
+    /// the query succeeded, and flags describing the transport used.
+    #[cfg(cares1_29)]
+    pub fn set_server_state_callback<F>(&mut self, callback: F) -> &mut Self
+    where
+        F: Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static,
+    {
+        self.inner.set_server_state_callback(callback);
+        self
+    }
 }
 
 /// An asynchronous DNS resolver, which returns results via callbacks.
 ///
+/// Lookup callbacks can submit further lookups on the same resolver.
+/// Never block in a callback waiting for a lookup to complete.
+///
 /// Note that dropping the resolver will cause all outstanding requests to fail with result
 /// `c_ares::Error::EDESTRUCTION`.
 pub struct Resolver {
-    ares_channel: Arc<Mutex<c_ares::Channel>>,
+    ares_channel: Arc<c_ares::Channel>,
 
     // Present when we run our own event loop; `None` when c-ares manages its built-in event
     // thread (the thread stops automatically when the Channel is destroyed).
@@ -237,10 +254,7 @@ impl Resolver {
         #[cfg(not(cares1_26))]
         let event_loop = Some(EventLoop::new(&mut inner)?);
 
-        // Create the channel.
-        let ares_channel = Arc::new(Mutex::new(c_ares::Channel::with_options(inner)?));
-
-        // Start the custom event loop if we're using one.
+        let ares_channel = Arc::new(c_ares::Channel::with_options(inner)?);
         let stopper = event_loop.map(|el| el.run(Arc::clone(&ares_channel)));
 
         Ok(Self {
@@ -252,7 +266,7 @@ impl Resolver {
     /// Reinitialize a channel from system configuration.
     #[cfg(cares1_22)]
     pub fn reinit(&self) -> c_ares::Result<&Self> {
-        self.ares_channel.lock().unwrap().reinit()?;
+        self.ares_channel.reinit()?;
         Ok(self)
     }
 
@@ -266,7 +280,7 @@ impl Resolver {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.ares_channel.lock().unwrap().set_servers(servers)?;
+        self.ares_channel.set_servers(servers)?;
         Ok(self)
     }
 
@@ -276,24 +290,24 @@ impl Resolver {
     /// accepts.
     #[cfg(cares1_24)]
     pub fn servers(&self) -> c_ares::Result<Vec<String>> {
-        self.ares_channel.lock().unwrap().servers()
+        self.ares_channel.servers()
     }
 
     /// Set the local IPv4 address from which to make queries.
     pub fn set_local_ipv4(&self, ipv4: Ipv4Addr) -> &Self {
-        self.ares_channel.lock().unwrap().set_local_ipv4(ipv4);
+        self.ares_channel.set_local_ipv4(ipv4);
         self
     }
 
     /// Set the local IPv6 address from which to make queries.
     pub fn set_local_ipv6(&self, ipv6: Ipv6Addr) -> &Self {
-        self.ares_channel.lock().unwrap().set_local_ipv6(ipv6);
+        self.ares_channel.set_local_ipv6(ipv6);
         self
     }
 
     /// Set the local device from which to make queries.
     pub fn set_local_device(&self, device: &str) -> c_ares::Result<&Self> {
-        self.ares_channel.lock().unwrap().set_local_device(device)?;
+        self.ares_channel.set_local_device(device)?;
         Ok(self)
     }
 
@@ -308,27 +322,8 @@ impl Resolver {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.ares_channel.lock().unwrap().set_sortlist(sortlist)?;
+        self.ares_channel.set_sortlist(sortlist)?;
         Ok(self)
-    }
-
-    /// Set a callback function to be invoked whenever a query on the channel completes.
-    ///
-    /// `callback(server, success, flags)` will be called when a query completes.
-    ///
-    /// - `server` indicates the DNS server that was used for the query.
-    /// - `success` indicates whether the query succeeded or not.
-    /// - `flags` is a bitmask of flags describing various aspects of the query.
-    #[cfg(cares1_29)]
-    pub fn set_server_state_callback<F>(&self, callback: F) -> &Self
-    where
-        F: Fn(&str, bool, ServerStateFlags) + Send + Sync + 'static,
-    {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .set_server_state_callback(callback);
-        self
     }
 
     /// Look up the A records associated with `name`.
@@ -338,7 +333,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::AResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_a(name, handler);
+        self.ares_channel.query_a(name, handler);
     }
 
     /// Search for the A records associated with `name`.
@@ -348,7 +343,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::AResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_a(name, handler);
+        self.ares_channel.search_a(name, handler);
     }
 
     /// Look up the AAAA records associated with `name`.
@@ -358,7 +353,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::AAAAResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_aaaa(name, handler);
+        self.ares_channel.query_aaaa(name, handler);
     }
 
     /// Search for the AAAA records associated with `name`.
@@ -368,7 +363,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::AAAAResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_aaaa(name, handler);
+        self.ares_channel.search_aaaa(name, handler);
     }
 
     /// Look up the CAA records associated with `name`.
@@ -378,7 +373,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::CAAResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_caa(name, handler);
+        self.ares_channel.query_caa(name, handler);
     }
 
     /// Search for the CAA records associated with `name`.
@@ -388,7 +383,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::CAAResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_caa(name, handler);
+        self.ares_channel.search_caa(name, handler);
     }
 
     /// Look up the CNAME records associated with `name`.
@@ -398,7 +393,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::CNameResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_cname(name, handler);
+        self.ares_channel.query_cname(name, handler);
     }
 
     /// Search for the CNAME records associated with `name`.
@@ -408,10 +403,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::CNameResults>) + Send + 'static,
     {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .search_cname(name, handler);
+        self.ares_channel.search_cname(name, handler);
     }
 
     /// Look up the MX records associated with `name`.
@@ -421,7 +413,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::MXResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_mx(name, handler);
+        self.ares_channel.query_mx(name, handler);
     }
 
     /// Search for the MX records associated with `name`.
@@ -431,7 +423,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::MXResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_mx(name, handler);
+        self.ares_channel.search_mx(name, handler);
     }
 
     /// Look up the NAPTR records associated with `name`.
@@ -441,7 +433,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::NAPTRResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_naptr(name, handler);
+        self.ares_channel.query_naptr(name, handler);
     }
 
     /// Search for the NAPTR records associated with `name`.
@@ -451,10 +443,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::NAPTRResults>) + Send + 'static,
     {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .search_naptr(name, handler);
+        self.ares_channel.search_naptr(name, handler);
     }
 
     /// Look up the NS records associated with `name`.
@@ -464,7 +453,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::NSResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_ns(name, handler);
+        self.ares_channel.query_ns(name, handler);
     }
 
     /// Search for the NS records associated with `name`.
@@ -474,7 +463,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::NSResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_ns(name, handler);
+        self.ares_channel.search_ns(name, handler);
     }
 
     /// Look up the PTR records associated with `name`.
@@ -484,7 +473,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::PTRResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_ptr(name, handler);
+        self.ares_channel.query_ptr(name, handler);
     }
 
     /// Search for the PTR records associated with `name`.
@@ -494,7 +483,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::PTRResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_ptr(name, handler);
+        self.ares_channel.search_ptr(name, handler);
     }
 
     /// Look up the SOA record associated with `name`.
@@ -504,7 +493,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::SOAResult>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_soa(name, handler);
+        self.ares_channel.query_soa(name, handler);
     }
 
     /// Search for the SOA record associated with `name`.
@@ -514,7 +503,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::SOAResult>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_soa(name, handler);
+        self.ares_channel.search_soa(name, handler);
     }
 
     /// Look up the SRV records associated with `name`.
@@ -524,7 +513,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::SRVResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_srv(name, handler);
+        self.ares_channel.query_srv(name, handler);
     }
 
     /// Search for the SRV records associated with `name`.
@@ -534,7 +523,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::SRVResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_srv(name, handler);
+        self.ares_channel.search_srv(name, handler);
     }
 
     /// Look up the TXT records associated with `name`.
@@ -544,7 +533,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::TXTResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_txt(name, handler);
+        self.ares_channel.query_txt(name, handler);
     }
 
     /// Search for the TXT records associated with `name`.
@@ -554,7 +543,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::TXTResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_txt(name, handler);
+        self.ares_channel.search_txt(name, handler);
     }
 
     /// Look up the URI records associated with `name`.
@@ -564,7 +553,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::URIResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().query_uri(name, handler);
+        self.ares_channel.query_uri(name, handler);
     }
 
     /// Search for the URI records associated with `name`.
@@ -574,7 +563,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::URIResults>) + Send + 'static,
     {
-        self.ares_channel.lock().unwrap().search_uri(name, handler);
+        self.ares_channel.search_uri(name, handler);
     }
 
     /// Perform a host query by address.
@@ -584,10 +573,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<&c_ares::HostResults>) + Send + 'static,
     {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .get_host_by_address(address, handler);
+        self.ares_channel.get_host_by_address(address, handler);
     }
 
     /// Perform a host query by name.
@@ -597,10 +583,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<&c_ares::HostResults>) + Send + 'static,
     {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .get_host_by_name(name, family, handler);
+        self.ares_channel.get_host_by_name(name, family, handler);
     }
 
     /// Address-to-nodename translation in protocol-independent manner.
@@ -610,10 +593,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<c_ares::NameInfoResult>) + Send + 'static,
     {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .get_name_info(address, flags, handler);
+        self.ares_channel.get_name_info(address, flags, handler);
     }
 
     /// Initiate a host query by name and service.
@@ -629,8 +609,6 @@ impl Resolver {
         F: FnOnce(c_ares::Result<c_ares::AddrInfoResults>) + Send + 'static,
     {
         self.ares_channel
-            .lock()
-            .unwrap()
             .get_addrinfo(name, service, hints, handler);
     }
 
@@ -647,8 +625,6 @@ impl Resolver {
         F: FnOnce(c_ares::Result<&[u8]>) + Send + 'static,
     {
         self.ares_channel
-            .lock()
-            .unwrap()
             .query(name, dns_class, query_type, handler);
     }
 
@@ -665,8 +641,6 @@ impl Resolver {
         F: FnOnce(c_ares::Result<&[u8]>) + Send + 'static,
     {
         self.ares_channel
-            .lock()
-            .unwrap()
             .search(name, dns_class, query_type, handler);
     }
 
@@ -678,10 +652,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<&c_ares::DnsRecord>) + Send + 'static,
     {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .send_dnsrec(dnsrec, handler)
+        self.ares_channel.send_dnsrec(dnsrec, handler)
     }
 
     /// Initiate a DNS query for `name` with the given class and type, receiving a parsed
@@ -698,8 +669,6 @@ impl Resolver {
         F: FnOnce(c_ares::Result<&c_ares::DnsRecord>) + Send + 'static,
     {
         self.ares_channel
-            .lock()
-            .unwrap()
             .query_dnsrec(name, dns_class, query_type, handler)
     }
 
@@ -710,10 +679,7 @@ impl Resolver {
     where
         F: FnOnce(c_ares::Result<&c_ares::DnsRecord>) + Send + 'static,
     {
-        self.ares_channel
-            .lock()
-            .unwrap()
-            .search_dnsrec(dnsrec, handler)
+        self.ares_channel.search_dnsrec(dnsrec, handler)
     }
 
     /// Block until notified that there are no longer any queries in queue, or the specified
@@ -722,31 +688,18 @@ impl Resolver {
     /// Pass `None` to wait indefinitely.
     #[cfg(cares1_27)]
     pub fn queue_wait_empty(&self, timeout: Option<std::time::Duration>) -> c_ares::Result<()> {
-        // Call ares_queue_wait_empty without holding the channel Mutex.
-        //
-        // This function blocks until all queries complete. If we held the
-        // Mutex, the event loop thread would be unable to call process_fd,
-        // causing a deadlock. This is safe because ares_queue_wait_empty is
-        // only functional when c-ares has thread safety (otherwise it returns
-        // ENOTIMP), and thread-safe c-ares has internal locking.
-        let raw = self.ares_channel.lock().unwrap().as_raw();
-        let timeout_ms: core::ffi::c_int = match timeout {
-            None => -1,
-            Some(d) => d.as_millis().try_into().unwrap_or(core::ffi::c_int::MAX),
-        };
-        let rc = unsafe { c_ares_sys::ares_queue_wait_empty(raw, timeout_ms) };
-        c_ares::Error::try_from(rc).map_or(Ok(()), Err)
+        self.ares_channel.queue_wait_empty(timeout)
     }
 
     /// Retrieve the total number of active queries pending answers from servers.
     #[cfg(cares1_27)]
     pub fn queue_active_queries(&self) -> usize {
-        self.ares_channel.lock().unwrap().queue_active_queries()
+        self.ares_channel.queue_active_queries()
     }
 
     /// Cancel all requests made on this `Resolver`.
     pub fn cancel(&self) {
-        self.ares_channel.lock().unwrap().cancel();
+        self.ares_channel.cancel();
     }
 }
 
@@ -863,6 +816,79 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_lookups() {
+        let resolver = Resolver::new().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..32 {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        resolver.get_host_by_name(
+                            "127.0.0.1",
+                            c_ares::AddressFamily::INET,
+                            move |result| {
+                                let _ = tx.send(result.is_ok());
+                            },
+                        );
+                        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn synchronous_callback_can_reenter_resolver() {
+        // Numeric lookups complete inside the originating call. Run it on a
+        // worker so a regression fails the test rather than hanging the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let resolver = Arc::new(Resolver::new().unwrap());
+            let inner = Arc::clone(&resolver);
+            resolver.get_host_by_name("127.0.0.1", c_ares::AddressFamily::INET, move |_| {
+                inner.get_host_by_name("127.0.0.2", c_ares::AddressFamily::INET, move |result| {
+                    let _ = tx.send(result.is_ok());
+                });
+            });
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn response_callback_can_start_another_lookup() {
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let timeout = Duration::from_secs(5);
+        server.set_read_timeout(Some(timeout)).unwrap();
+        let resolver = Arc::new(Resolver::new().unwrap());
+        resolver
+            .set_servers([server.local_addr().unwrap().to_string()])
+            .unwrap();
+        let inner = Arc::clone(&resolver);
+        let (tx, rx) = std::sync::mpsc::channel();
+        resolver.query_a("one.example.", move |_| {
+            inner.query_aaaa("two.example.", move |result| {
+                let _ = tx.send(result.err());
+            });
+        });
+        respond_nxdomain(&server);
+        respond_nxdomain(&server);
+        assert_eq!(
+            rx.recv_timeout(timeout).unwrap(),
+            Some(c_ares::Error::ENOTFOUND)
+        );
+    }
+
+    fn respond_nxdomain(server: &std::net::UdpSocket) {
+        let mut packet = [0; 2048];
+        let (len, peer) = server.recv_from(&mut packet).unwrap();
+        // Echo the question as an NXDOMAIN response.
+        packet[2] |= 0x80;
+        packet[3] = 0x83;
+        server.send_to(&packet[..len], peer).unwrap();
+    }
+
+    #[test]
     fn resolver_with_options() {
         let mut options = Options::new();
         options.set_timeout(Duration::from_secs(2)).set_tries(2);
@@ -934,10 +960,22 @@ mod tests {
 
     #[test]
     #[cfg(cares1_29)]
-    fn resolver_set_server_state_callback() {
-        let resolver = Resolver::new().unwrap();
-        let result = resolver.set_server_state_callback(|_server, _success, _flags| {});
-        assert!(std::ptr::eq(result, &raw const resolver));
+    fn server_state_callback_from_options() {
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut options = Options::new();
+        options.set_server_state_callback(move |server, _, _| {
+            let _ = tx.send(server.to_owned());
+        });
+        let resolver = Resolver::with_options(options).unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        resolver.set_servers([&address]).unwrap();
+        resolver.query_a("one.example.", |_| {});
+        respond_nxdomain(&server);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), address);
     }
 
     #[test]
@@ -964,10 +1002,6 @@ mod tests {
         assert!(result.is_ok() || result == Err(c_ares::Error::ENOTIMP));
     }
 
-    // Regression test: queue_wait_empty must not hold the channel Mutex while
-    // blocking, otherwise the event loop thread cannot call process_fd and
-    // queries can never complete.
-    //
     // The query has a 1s timeout against a non-routable address. If the event
     // loop can make progress, the query times out at ~1s and queue_wait_empty
     // returns promptly. If deadlocked, the query timeout never fires.

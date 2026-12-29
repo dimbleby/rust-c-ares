@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix a deadlock when starting another lookup from a resolver callback.
+  Use native channel locking when available and a recursive Rust mutex otherwise.
+- Move `set_server_state_callback` from all three resolver types to `Options`.
+  Register the callback before calling `with_options`.
 - set_query_cache_max_ttl now accepts a `Duration`
 - `servers()` now returns a `Result` on all resolvers to distinguish
   retrieval failure from an empty server list.

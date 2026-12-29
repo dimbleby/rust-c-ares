@@ -26,7 +26,7 @@ mod inner {
             .set_tries(3)
             .set_event_thread(c_ares::EventSys::Default);
 
-        let mut channel = c_ares::Channel::with_options(options)?;
+        let channel = c_ares::Channel::with_options(options)?;
         channel.set_servers(["8.8.8.8"])?;
 
         // Build hints requesting both IPv4 and IPv6 with canonical name.

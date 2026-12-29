@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+use parking_lot::ReentrantMutex;
 
 mod options;
 
@@ -120,26 +120,15 @@ struct OwnedChannel {
 }
 
 impl Channel {
-    fn lock(&self) -> Option<ReentrantMutexGuard<'_, ()>> {
-        self.fallback_lock.as_ref().map(ReentrantMutex::lock)
+    // Keep shared channel operations inside the closure: the pointer alone
+    // does not retain the fallback lock.
+    fn with_raw<R>(&self, f: impl FnOnce(c_ares_sys::ares_channel) -> R) -> R {
+        let _guard = self.fallback_lock.as_ref().map(ReentrantMutex::lock);
+        f(self.inner().raw.as_ptr())
     }
 
     fn inner(&self) -> &OwnedChannel {
         self.inner.as_ref().unwrap()
-    }
-
-    /// Returns the raw `ares_channel` pointer.
-    ///
-    /// # Safety
-    ///
-    /// The returned pointer is only valid for the lifetime of this `Channel`.
-    /// Callers must ensure that any use of the pointer is compatible with
-    /// concurrent access (e.g. only call thread-safe c-ares functions).
-    /// Raw calls bypass the Rust fallback lock. Without native thread safety,
-    /// callers must ensure exclusive access, including with respect to calls
-    /// through this wrapper.
-    pub fn as_raw(&self) -> c_ares_sys::ares_channel {
-        self.inner().raw.as_ptr()
     }
 
     /// Create a new channel for name service lookups, with default `Options`.
@@ -243,8 +232,7 @@ impl Channel {
     /// Reinitialize a channel from system configuration.
     #[cfg(cares1_22)]
     pub fn reinit(&self) -> Result<&Self> {
-        let _guard = self.lock();
-        let rc = unsafe { c_ares_sys::ares_reinit(self.as_raw()) };
+        let rc = self.with_raw(|channel| unsafe { c_ares_sys::ares_reinit(channel) });
         status_to_result(rc)?;
         Ok(self)
     }
@@ -257,8 +245,8 @@ impl Channel {
         let library = LibraryGuard::acquire()?;
 
         let mut ares_channel = ptr::null_mut();
-        let _guard = self.lock();
-        let rc = unsafe { c_ares_sys::ares_dup(&raw mut ares_channel, self.as_raw()) };
+        let rc = self
+            .with_raw(|channel| unsafe { c_ares_sys::ares_dup(&raw mut ares_channel, channel) });
         if rc != c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             return Err(Error::from(rc));
         }
@@ -286,8 +274,7 @@ impl Channel {
     pub fn process_fd(&self, read_fd: Option<Socket>, write_fd: Option<Socket>) {
         let rfd = read_fd.unwrap_or(c_ares_sys::ARES_SOCKET_BAD);
         let wfd = write_fd.unwrap_or(c_ares_sys::ARES_SOCKET_BAD);
-        let _guard = self.lock();
-        unsafe { c_ares_sys::ares_process_fd(self.as_raw(), rfd, wfd) }
+        self.with_raw(|channel| unsafe { c_ares_sys::ares_process_fd(channel, rfd, wfd) })
     }
 
     /// Process events on multiple file descriptors based on the event mask associated with each
@@ -295,15 +282,14 @@ impl Channel {
     /// trigger additional logic such as timeout processing on each call.
     #[cfg(cares1_34)]
     pub fn process_fds(&self, events: &[FdEvents], flags: ProcessFlags) -> Result<()> {
-        let _guard = self.lock();
-        let rc = unsafe {
+        let rc = self.with_raw(|channel| unsafe {
             c_ares_sys::ares_process_fds(
-                self.as_raw(),
+                channel,
                 events.as_ptr().cast(),
                 events.len(),
                 flags.bits(),
             )
-        };
+        });
         status_to_result(rc)
     }
 
@@ -332,9 +318,9 @@ impl Channel {
             servers_csv.push_str(s.as_ref());
         }
         let c_servers = CString::new(servers_csv).map_err(|_| Error::EBADSTR)?;
-        let _guard = self.lock();
-        let ares_rc =
-            unsafe { c_ares_sys::ares_set_servers_ports_csv(self.as_raw(), c_servers.as_ptr()) };
+        let ares_rc = self.with_raw(|channel| unsafe {
+            c_ares_sys::ares_set_servers_ports_csv(channel, c_servers.as_ptr())
+        });
         if ares_rc == c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             Ok(self)
         } else {
@@ -353,8 +339,7 @@ impl Channel {
     /// not report the cause.
     #[cfg(cares1_24)]
     pub fn servers(&self) -> Result<Vec<String>> {
-        let _guard = self.lock();
-        let csv = unsafe { c_ares_sys::ares_get_servers_csv(self.as_raw()) };
+        let csv = self.with_raw(|channel| unsafe { c_ares_sys::ares_get_servers_csv(channel) });
         Self::parse_servers_csv(csv)
     }
 
@@ -377,26 +362,25 @@ impl Channel {
 
     /// Set the local IPv4 address from which to make queries.
     pub fn set_local_ipv4(&self, ipv4: Ipv4Addr) -> &Self {
-        let _guard = self.lock();
-        unsafe { c_ares_sys::ares_set_local_ip4(self.as_raw(), u32::from(ipv4)) }
+        self.with_raw(|channel| unsafe {
+            c_ares_sys::ares_set_local_ip4(channel, u32::from(ipv4))
+        });
         self
     }
 
     /// Set the local IPv6 address from which to make queries.
     pub fn set_local_ipv6(&self, ipv6: Ipv6Addr) -> &Self {
         let in6_addr = ipv6_as_in6_addr(&ipv6);
-        let _guard = self.lock();
-        unsafe {
-            c_ares_sys::ares_set_local_ip6(self.as_raw(), ptr::from_ref(&in6_addr).cast());
-        }
+        self.with_raw(|channel| unsafe {
+            c_ares_sys::ares_set_local_ip6(channel, ptr::from_ref(&in6_addr).cast());
+        });
         self
     }
 
     /// Set the local device from which to make queries.
     pub fn set_local_device(&self, device: &str) -> Result<&Self> {
         let c_dev = CString::new(device).map_err(|_| Error::EBADSTR)?;
-        let _guard = self.lock();
-        unsafe { c_ares_sys::ares_set_local_dev(self.as_raw(), c_dev.as_ptr()) }
+        self.with_raw(|channel| unsafe { c_ares_sys::ares_set_local_dev(channel, c_dev.as_ptr()) });
         Ok(self)
     }
 
@@ -419,8 +403,9 @@ impl Channel {
             sortlist_str.push_str(s.as_ref());
         }
         let c_sortlist = CString::new(sortlist_str).map_err(|_| Error::EBADSTR)?;
-        let _guard = self.lock();
-        let ares_rc = unsafe { c_ares_sys::ares_set_sortlist(self.as_raw(), c_sortlist.as_ptr()) };
+        let ares_rc = self.with_raw(|channel| unsafe {
+            c_ares_sys::ares_set_sortlist(channel, c_sortlist.as_ptr())
+        });
         if ares_rc == c_ares_sys::ares_status_t::ARES_SUCCESS as i32 {
             Ok(self)
         } else {
@@ -733,18 +718,17 @@ impl Channel {
             IpAddr::V4(_) => (AddressFamily::INET, mem::size_of::<c_types::in_addr>()),
             IpAddr::V6(_) => (AddressFamily::INET6, mem::size_of::<c_types::in6_addr>()),
         };
-        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
-        unsafe {
+        self.with_raw(|channel| unsafe {
             c_ares_sys::ares_gethostbyaddr(
-                self.as_raw(),
+                channel,
                 c_addr,
                 length as i32,
                 family as i32,
                 Some(get_host_callback::<F>),
                 c_arg.cast(),
             );
-        }
+        });
     }
 
     /// Perform a host query by name.
@@ -758,17 +742,16 @@ impl Channel {
             handler(Err(Error::EBADNAME));
             return;
         };
-        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
-        unsafe {
+        self.with_raw(|channel| unsafe {
             c_ares_sys::ares_gethostbyname(
-                self.as_raw(),
+                channel,
                 c_name.as_ptr(),
                 family as i32,
                 Some(get_host_callback::<F>),
                 c_arg.cast(),
             );
-        }
+        });
     }
 
     /// Address-to-nodename translation in protocol-independent manner.
@@ -796,18 +779,17 @@ impl Channel {
             SocketAddr::V4(_) => mem::size_of::<c_types::sockaddr_in>(),
             SocketAddr::V6(_) => mem::size_of::<c_types::sockaddr_in6>(),
         };
-        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
-        unsafe {
+        self.with_raw(|channel| unsafe {
             c_ares_sys::ares_getnameinfo(
-                self.as_raw(),
+                channel,
                 c_addr,
                 length as c_ares_sys::ares_socklen_t,
                 flags.bits(),
                 Some(get_name_info_callback::<F>),
                 c_arg.cast(),
             );
-        }
+        });
     }
 
     /// Initiate a host query by name and service.
@@ -834,18 +816,17 @@ impl Channel {
             return;
         };
         let c_hints: c_ares_sys::ares_addrinfo_hints = hints.into();
-        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
-        unsafe {
+        self.with_raw(|channel| unsafe {
             c_ares_sys::ares_getaddrinfo(
-                self.as_raw(),
+                channel,
                 c_name.as_ptr(),
                 c_service.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 &raw const c_hints,
                 Some(get_addrinfo_callback::<F>),
                 c_arg.cast(),
             );
-        }
+        });
     }
 
     /// Initiate a single-question DNS query for `name`.  The class and type of the query are per
@@ -923,17 +904,16 @@ impl Channel {
         F: FnOnce(Result<&DnsRecord>) + Send + 'static,
     {
         let mut qid: u16 = 0;
-        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
-        let status = unsafe {
+        let status = self.with_raw(|channel| unsafe {
             c_ares_sys::ares_send_dnsrec(
-                self.as_raw(),
+                channel,
                 dnsrec.as_raw(),
                 Some(dnsrec_callback::<F>),
                 c_arg.cast(),
                 &raw mut qid,
             )
-        };
+        });
 
         status_to_result(status)?;
         Ok(qid)
@@ -982,11 +962,10 @@ impl Channel {
     {
         let c_name = CString::new(name).map_err(|_| Error::EBADNAME)?;
         let mut qid: u16 = 0;
-        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
-        let status = unsafe {
+        let status = self.with_raw(|channel| unsafe {
             c_ares_sys::ares_query_dnsrec(
-                self.as_raw(),
+                channel,
                 c_name.as_ptr(),
                 dns_class.into(),
                 query_type.into(),
@@ -994,7 +973,7 @@ impl Channel {
                 c_arg.cast(),
                 &raw mut qid,
             )
-        };
+        });
 
         status_to_result(status)?;
         Ok(qid)
@@ -1026,16 +1005,15 @@ impl Channel {
     where
         F: FnOnce(Result<&DnsRecord>) + Send + 'static,
     {
-        let _guard = self.lock();
         let c_arg = Box::into_raw(Box::new(handler));
-        let status = unsafe {
+        let status = self.with_raw(|channel| unsafe {
             c_ares_sys::ares_search_dnsrec(
-                self.as_raw(),
+                channel,
                 dnsrec.as_raw(),
                 Some(dnsrec_callback::<F>),
                 c_arg.cast(),
             )
-        };
+        });
 
         status_to_result(status)
     }
@@ -1045,15 +1023,13 @@ impl Channel {
     /// Callbacks will be invoked for each pending query, passing a result
     /// `Err(Error::ECANCELLED)`.
     pub fn cancel(&self) {
-        let _guard = self.lock();
-        unsafe { c_ares_sys::ares_cancel(self.as_raw()) }
+        self.with_raw(|channel| unsafe { c_ares_sys::ares_cancel(channel) })
     }
 
     /// Kick c-ares to process a pending write.
     #[cfg(cares1_34)]
     pub fn process_pending_write(&self) {
-        let _guard = self.lock();
-        unsafe { c_ares_sys::ares_process_pending_write(self.as_raw()) }
+        self.with_raw(|channel| unsafe { c_ares_sys::ares_process_pending_write(channel) })
     }
 
     /// Return the maximum time to wait before processing timeouts.
@@ -1080,8 +1056,9 @@ impl Channel {
             tv_sec: 0,
             tv_usec: 0,
         };
-        let _guard = self.lock();
-        let result = unsafe { c_ares_sys::ares_timeout(self.as_raw(), maxtv_ptr, &raw mut tv) };
+        let result = self.with_raw(|channel| unsafe {
+            c_ares_sys::ares_timeout(channel, maxtv_ptr, &raw mut tv)
+        });
         unsafe { result.as_ref() }
             .map(|tv| Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32) * 1000))
     }
@@ -1099,8 +1076,8 @@ impl Channel {
             None => -1,
             Some(d) => d.as_millis().try_into().unwrap_or(c_int::MAX),
         };
-        let _guard = self.lock();
-        let rc = unsafe { c_ares_sys::ares_queue_wait_empty(self.as_raw(), timeout_ms) };
+        let rc = self
+            .with_raw(|channel| unsafe { c_ares_sys::ares_queue_wait_empty(channel, timeout_ms) });
         status_to_result(rc)
     }
 
@@ -1111,8 +1088,7 @@ impl Channel {
     /// reflected in this number.
     #[cfg(cares1_27)]
     pub fn queue_active_queries(&self) -> usize {
-        let _guard = self.lock();
-        unsafe { c_ares_sys::ares_queue_active_queries(self.as_raw()) }
+        self.with_raw(|channel| unsafe { c_ares_sys::ares_queue_active_queries(channel) })
     }
 }
 

@@ -4,6 +4,8 @@
 
 - Channel queries, event processing and configuration now take `&self`.
   Configuration setters now return shared rather than mutable references.
+- Remove `Channel::as_raw()`, which bypassed the fallback lock on builds
+  without native thread safety.
 - Move `set_server_state_callback` and `set_pending_write_callback` from
   `Channel` to `Options`. Configure callbacks before creating the channel.
   `set_pending_write_callback` is unsafe: the callback must not re-enter the

@@ -13,18 +13,17 @@ macro_rules! ares_call {
             $handler(Err(Error::EBADNAME));
             return;
         };
-        let _guard = $channel.lock();
         let c_arg = Box::into_raw(Box::new($handler));
-        unsafe {
+        $channel.with_raw(|channel| unsafe {
             c_ares_sys::$ares_call(
-                $channel.as_raw(),
+                channel,
                 c_name.as_ptr(),
                 $dns_class as c_int,
                 $query_type as c_int,
                 Some($callback),
                 c_arg.cast(),
             );
-        }
+        });
     }};
 }
 

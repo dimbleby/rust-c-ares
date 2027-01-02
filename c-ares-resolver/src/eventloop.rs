@@ -117,6 +117,16 @@ impl EventLoop {
             unsafe { options.set_pending_write_callback(callback) };
         }
 
+        #[cfg(cares1_35)]
+        {
+            let poller = Arc::clone(&poller);
+            options.set_query_enqueue_callback(move || {
+                poller
+                    .notify()
+                    .expect("Failed to notify poller of query enqueue");
+            });
+        }
+
         Ok(Self {
             poller,
             interests,
@@ -140,12 +150,19 @@ impl EventLoop {
     // lifetime.
     #[allow(clippy::needless_pass_by_value)]
     fn event_loop_thread(self, ares_channel: Arc<c_ares::Channel>) {
-        const MAX_POLL: Duration = Duration::from_millis(500);
         let mut events = polling::Events::new();
+
+        // Without the query enqueue callback we have no way to be woken when
+        // a new query arrives on an existing connection, so we cap the poll
+        // interval.  With the callback we can block until needed.
+        #[cfg(not(cares1_35))]
+        const MAX_POLL: Option<Duration> = Some(Duration::from_millis(500));
+        #[cfg(cares1_35)]
+        const MAX_POLL: Option<Duration> = None;
 
         loop {
             // Ask c-ares how long until the next timeout fires.
-            let timeout = ares_channel.timeout(Some(MAX_POLL));
+            let timeout = ares_channel.timeout(MAX_POLL);
 
             // Wait for something to happen.
             events.clear();
